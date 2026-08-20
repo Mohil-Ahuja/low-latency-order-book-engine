@@ -1,141 +1,479 @@
 # Low-Latency Order Book Engine
 
 A market data feed handler and order book reconstruction engine in C++23.
-Reads NASDAQ ITCH 5.0 over MoldUDP64 from a real UDP multicast socket,
-rebuilds the limit order book, and reports latency as a distribution rather
+
+It reads a NASDAQ ITCH 5.0 feed off a real UDP multicast socket, rebuilds the
+live limit order book, and reports its own latency as a distribution rather
 than an average.
 
-**3,000,000 messages/second sustained, zero loss. Book update p50 of 6 µs per
-40-message datagram — about 150 ns per message.**
+**3,000,000 messages/second sustained with zero loss. 185 ns per message to
+update the book — down from 662 ns.**
 
-Every performance claim here was measured on the machine described below, with
-the measurement methodology documented and the failures kept in.
+Every number on this page was measured on the machine described in
+[Limitations](#limitations), with the methodology written down and the failed
+experiments kept in.
 
 ---
 
-## What it does
+## Contents
+
+- [What this actually does](#what-this-actually-does)
+- [Results](#results)
+- [How it works](#how-it-works)
+- [What was wrong](#what-was-wrong)
+- [Correctness](#correctness)
+- [How it was measured](#how-it-was-measured)
+- [Building and running](#building-and-running)
+- [Limitations](#limitations)
+- [Repository layout](#repository-layout)
+
+---
+
+## What this actually does
+
+An exchange does not send you the order book. It sends you a firehose of tiny
+messages — *order added*, *order cancelled*, *order executed* — and you are
+expected to rebuild the book yourself, in order, without falling behind, and
+without ever being wrong.
+
+That is the whole problem. Three things make it hard:
+
+1. **Volume.** Millions of messages per second, most of which add or remove
+   liquidity that never trades.
+2. **Loss.** It arrives over UDP multicast, which has no delivery guarantee. If
+   you miss one *order added* message and don't notice, every quote you publish
+   for the rest of the day is quietly wrong.
+3. **Latency that matters at the tail.** An average of 10 µs is useless
+   information if one message in a thousand takes 500 µs — because that
+   message is the one that arrives during the burst you actually needed to
+   react to.
+
+This project is two programs:
+
+- **`feedsim`** — pretends to be the exchange. Generates ITCH 5.0 messages,
+  wraps them in MoldUDP64 frames, and publishes them over real UDP multicast on
+  a fixed schedule. It can deliberately drop packets so the loss-handling path
+  gets exercised.
+- **`bookengine`** — the feed handler. Reads the socket, decodes the messages,
+  rebuilds a book per symbol, detects gaps, and measures how long every step
+  took.
+
+They run as separate processes and talk through the kernel. The engine is never
+fed by a function call pretending to be a network.
+
+---
+
+## Results
+
+### The headline
+
+| | p50 | p99 | p99.9 | per message |
+|---|---|---|---|---|
+| **Optimized book** (direct-mapped array) | **7.4 µs** | 28.5 µs | 57.9 µs | **185 ns** |
+| Naive book (`std::map`) | 26.5 µs | 77.3 µs | 197.5 µs | 662 ns |
+
+Measured per 40-message datagram, 200,000 msg/s, 64 symbols, three repetitions.
+**3.6× at p50, 3.4× at p99.9.**
+
+Run-to-run spread on p99.9 is 1.4–1.8×, so that difference is comfortably real.
+Anything smaller than 1.8× would not have been.
+
+### The distribution
+
+Both books, same feed, same seed. 25,002 datagrams each. This is measured data:
+
+```
+  latency  optimized (direct-mapped array)               naive (std::map)
+      4us  .                                             .
+      5us  #                                             .
+      6us  ########                                      .
+      7us  ############################################  #
+      8us  ################################              #
+     10us  #################                             ##
+     12us  #########                                     ###
+     14us  #####                                         ##########
+     16us  ###                                           ###############################
+     19us  ##                                            ###########################
+     23us  ##                                            ##################
+     28us  ##                                            ##########
+     33us  #                                             #######
+     39us  #                                             #####
+     46us  .                                             ####
+     55us  .                                             ###
+     66us  .                                             ##
+     78us  .                                             #
+     93us  .                                             #
+    110us  .                                             #
+    131us  .                                             .
+    156us  .                                             .
+    185us  .                                             .
+    220us  .                                             .
+    262us  .                                             .
+    312us  .                                             .
+    371us  .                                             .
+    441us  .                                             .
+    524us  .                                             .
+    623us                                                .
+    741us                                                .
+    882us                                                .
+    1.0ms                                                .
+    1.2ms                                                .
+    1.5ms  .                                             .
+    1.8ms  .                                             .
+    2.1ms  .
+    2.5ms  .
+```
+
+A `.` means the bucket is non-empty but too small to draw. Note that **both**
+distributions have a tail running three orders of magnitude past their median.
+That tail is why this project reports percentiles and never an average — and
+those far-right buckets are OS scheduling events, not book work.
+
+For the same data plotted properly, open `docs/results-page.html` in a browser.
+
+### Experiment 1 — the order book
+
+`std::map` price levels with a heap allocation per order, versus a
+direct-mapped array with an occupancy bitmap and a preallocated pool.
+
+| Book | p50 | p90 | p99 | p99.9 | p99.99 | max |
+|---|---|---|---|---|---|---|
+| **Direct-mapped array** | **7.4 µs** | 11.6 µs | 28.5 µs | **57.9 µs** | 171 µs | 485 µs |
+| `std::map` | 26.5 µs | 40.3 µs | 77.3 µs | 197.5 µs | 413 µs | 890 µs |
+
+**The win is memory layout, not algorithms.** Both are O(1) or O(log n) with
+small constants at these book depths. The naive one simply pays two or three
+*dependent* cache misses before it has even located the level it needs to
+change — and cancels and deletes, which must first *find* an existing order,
+are about 40% of the traffic.
+
+### Experiment 2 — the thread handoff
+
+A mutex and condition variable, versus a lock-free single-producer
+single-consumer ring. Same book code on both sides.
+
+| Queue | Book | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| **Lock-free SPSC** | fast | **8.1 µs** | 12.9 µs | 37.0 µs | 176 µs |
+| Lock-free SPSC | naive | 27.7 µs | 43.1 µs | 98.6 µs | 449 µs |
+| Mutex + condvar | fast | 33.5 µs | 56.0 µs | 110 µs | 301 µs |
+| Mutex + condvar | naive | 53.9 µs | 90.2 µs | 175 µs | 386 µs |
+
+*End to end: kernel receive timestamp → book updated, queue wait included.*
+
+**4.1× at p50** with the same book. The mutex version cannot do better: every
+single packet requires a futex wake and a scheduler decision before the
+consumer can touch it. Its floor is 25 µs. The lock-free floor is 4.4 µs.
+
+A useful sanity check hides in this table — the *book work* figures barely move
+between queues (7.4 µs vs 8.7 µs). The queue should change how long a packet
+*waits*, not how long the book *takes*. It doesn't. Good.
+
+### Throughput ceiling
+
+Rate swept until the engine stopped keeping up:
+
+| Requested | Achieved | Mean batch | Kernel drops | Queue drops | Gaps | Book p50 |
+|---|---|---|---|---|---|---|
+| 1,000,000 | 1,000,003 | 1.06 | 0 | 0 | 0 | 6.4 µs |
+| 2,000,000 | 1,999,995 | 1.20 | 0 | 0 | 0 | 5.9 µs |
+| 2,500,000 | 2,499,996 | 1.82 | 0 | 0 | 0 | 5.8 µs |
+| **3,000,000** | **3,000,007** | 1.80 | **0** | **0** | **0** | **6.0 µs** |
+| 3,500,000 | 3,499,958 | 1.79 | 0 | 2,309 | 465 | 7.8 µs |
+| 4,000,000 | 3,999,987 | 1.80 | 0 | 2,277 | 197 | 8.4 µs |
+
+**Three million messages per second, sustained, with nothing lost.** It breaks
+somewhere between 3.0M and 3.5M.
+
+Two details matter more than the headline:
+
+- **Kernel drops stay at zero even past the breaking point.** The socket is
+  never the bottleneck — the book thread is. That is the two-thread design
+  working exactly as intended: the reader keeps draining the kernel no matter
+  how far behind the consumer falls, so losses happen in *our* ring where we
+  can count and attribute them, instead of invisibly inside the kernel.
+- **The queue drops show up as sequence gaps.** 2,309 dropped datagrams became
+  465 reported gaps. Those gaps are *ours*, not the feed's, and both numbers
+  are reported separately so they can never be confused. A handler that
+  reported only "465 gaps" would be blaming the network for its own slowness.
+
+### Experiment 5 — receive backends (no winner)
+
+Four ways of getting packets out of the kernel:
+
+| Backend | Book p50 | End-to-end p50 | End-to-end p99.9 | **Mean batch** |
+|---|---|---|---|---|
+| `recv` | 8.2 µs | 10.0 µs | 409 µs | **1.00** |
+| `recvmmsg` | 10.6 µs | 11.5 µs | 2063 µs | **1.01** |
+| `io_uring` | 9.6 µs | 10.4 µs | 223 µs | **1.00** |
+| `io_uring` + SQPOLL | 10.5 µs | 11.5 µs | 335 µs | **1.00** |
+
+**That last column invalidates the rest of the table.**
+
+`recvmmsg`, `io_uring` and SQPOLL all exist to amortize the cost of getting
+packets out of the kernel across *many packets at once*. A mean batch size of
+1.00 means every receive call returned exactly one datagram — so all three were
+measured with their entire reason for existing switched off.
+
+On this workload the receive path is never the bottleneck, so replacing it
+cannot help. The honest conclusion is a negative one: **at these rates, on this
+machine, the choice of receive backend does not matter.** Reporting `io_uring`
+as "1.8× better at p99.9" would be true of the numbers and completely
+misleading about the cause.
+
+---
+
+## How it works
 
 ```
 ┌────────────────────────┐      UDP multicast 239.192.0.1:31337
 │  feedsim (process A)   │  ─────  MoldUDP64 framed ITCH 5.0  ─────►
 │  ITCH 5.0 encoder      │
 │  open-loop rate control│
-│  gap/reorder injector  │
+│  gap / reorder injector│
 └────────────────────────┘
                                              │
 ┌────────────────────────────────────────────▼───────────────────────┐
 │  bookengine (process B)                                            │
 │                                                                    │
-│  RX thread (pinned)                  Book thread (pinned)          │
-│  ├ recv / recvmmsg / io_uring        ├ MoldUDP64 unframe + seq gap │
-│  ├ SO_TIMESTAMPNS kernel arrival     ├ ITCH decode (big-endian)    │
-│  ├ rdtscp t0                         ├ apply to per-symbol book    │
-│  └ push ──────► SPSC ring ─────────► ├ rdtscp t1                   │
-│                 lock-free            └ histogram.record(t1 - t0)   │
+│  RX thread (pinned, core 2)          Book thread (pinned, core 4)  │
+│  ├ recv / recvmmsg / io_uring        ├ MoldUDP64 unframe           │
+│  ├ SO_TIMESTAMPNS kernel arrival     ├ sequence gap check          │
+│  ├ rdtscp t0                         ├ ITCH decode (big-endian)    │
+│  └ push ──────► SPSC ring ─────────► ├ apply to per-symbol book    │
+│                 lock-free            ├ rdtscp t1                   │
+│                 padded indices       └ histogram.record(t1 - t0)   │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-Two processes, real datagrams, real kernel. The engine is never fed by a
-function call pretending to be a network.
+**Why two threads.** So a slow consumer can never stall the reader. If the book
+thread falls behind, packets pile up in the ring and eventually drop — but the
+kernel's receive buffer keeps being drained, so we always know exactly what we
+lost and why.
 
-- **Order book** — direct-mapped price level array indexed by tick offset,
-  occupancy bitmap scanned with `countl_zero`/`countr_zero` for the touch,
-  intrusive FIFO list per level preserving time priority, preallocated order
-  pool, open-addressing `order_ref → slot` map. No allocation after startup.
-- **Lock-free SPSC ring** between RX and book threads, cache-line padded with
-  per-side cached opposite indices, so the contended line is touched only when
-  the queue looks full or empty.
-- **Gap detection** — MoldUDP64 sequence tracking distinguishing loss,
-  duplication (normal on dual-line feeds) and reordering, marking the book
-  `STALE` when messages are lost and cannot be recovered.
-- **Latency measurement** — TSC calibrated against `CLOCK_MONOTONIC`, timer
-  self-cost measured and reported, HdrHistogram-style buckets recorded in O(1)
-  with no allocation on the hot path.
+**The order book.** Per symbol, per side:
 
-## Results
+- Price levels are a **direct-mapped array** indexed by tick offset —
+  `(price - base) / tick` — so finding a level is an array index, not a
+  red-black tree descent.
+- An **occupancy bitmap** over those levels, scanned with `countl_zero` /
+  `countr_zero`, so the best bid/ask is a couple of instructions rather than a
+  pointer chase to the tree's leftmost node.
+- Orders sit in a **preallocated pool**, linked into an **intrusive FIFO list**
+  per level, which preserves time priority and makes "where am I in the queue"
+  answerable.
+- An **open-addressing hash map** from order reference to pool slot, so cancels
+  and executions are one cache line instead of a chained-bucket walk.
+- **Nothing is allocated after startup.**
 
-| | p50 | p99 | p99.9 |
-|---|---|---|---|
-| **Optimized book** | **7.4 µs** | 28.5 µs | 57.9 µs |
-| Naive `std::map` book | 26.5 µs | 77.3 µs | 197.5 µs |
+Prices outside the window fall back to an exact (slower) path rather than being
+silently merged — see [What was wrong](#what-was-wrong).
 
-3.6× at p50, 3.4× at p99.9, against a run-to-run spread of 1.4–1.8×. Per
-message: **662 ns → 185 ns**. The win is memory layout, not algorithms.
+**The ring buffer.** Bounded, power-of-two, fixed 2 KB slots so nothing
+allocates on the hot path. Producer and consumer indices are on separate cache
+lines, and each side keeps a **cached copy of the other's index**, so the
+contended line is only touched when the queue looks full or empty.
 
-Full results, including the experiments that produced nothing:
+**Gap detection.** MoldUDP64 sequence numbers tell you what happened to a
+datagram, and the three cases need different responses:
 
-- [`docs/results/00-tsc-probe.md`](docs/results/00-tsc-probe.md) — can this
-  machine be timed at all?
-- [`docs/results/01-naive-baseline.md`](docs/results/01-naive-baseline.md) —
-  the "before"
-- [`docs/results/02-experiment-matrix.md`](docs/results/02-experiment-matrix.md)
-  — book and queue comparisons
-- [`docs/results/03-throughput-and-backends.md`](docs/results/03-throughput-and-backends.md)
-  — throughput ceiling, and why the receive-backend experiment has no winner
+| Case | Response |
+|---|---|
+| **Loss** | Record it, resynchronize, mark the book `STALE` |
+| **Duplicate** | Drop silently — normal on dual-line feeds |
+| **Reorder** | Handled by the same sequence arithmetic |
 
-## What didn't work, and what was wrong
+When messages are lost and cannot be recovered, the book is marked stale and
+says so. A handler that cannot distinguish "I am complete" from "I am missing
+orders I will never see" will publish a confidently wrong book, which is the
+worst failure mode available to it.
 
-The measurement was wrong before the code was. In rough order of how much each
-mattered:
+---
 
-**The platform lied about the clock.** Under WSL2 the kernel prints
-`Marking TSC unstable due to running on Hyper-V` and hides `constant_tsc` and
-`nonstop_tsc`, because Hyper-V synthesizes CPUID. A harness that trusted those
-flags would refuse to run on a perfectly timeable CPU. Measuring directly
-showed the tick rate varies by **0.9 parts per million** across ten windows.
-Separately, calibration caught a **6.5% systematic error**: the guest TSC runs
-at 2.7595 GHz against a 2.592 GHz nominal, and deriving nanoseconds from the
-nominal figure would have been silently, self-consistently wrong everywhere.
+## What was wrong
 
-**The simulator was the thing being measured.** Generating messages inside the
-send loop made the sender miss its schedule by up to 12 ms, then burst to catch
-up. The engine reported a p50 of 36 µs against a 4 µs floor — real latency, but
-the generator's. The whole stream is now built before the timed loop starts.
+The measurement was wrong before the code was. These are kept in because a
+wrong measurement that produces a plausible-looking result is a more useful
+lesson than a clean one.
 
-**A result that didn't survive repetition.** One early run showed the mutex
-queue beating the lock-free ring by 2.8× at p99.9 — a striking, publishable
-finding. It came from the run above, where the tail being measured was the
-simulator's. Three repetitions with a fixed generator reversed it. Kept in the
-write-up, because a wrong measurement that produces a plausible result is the
-more useful lesson.
+### The platform lied about the clock
 
-**The fuzzer tested the happy path twice.** The direct-mapped book locates a
-level with `(price - base) / tick`. Integer division silently merges any price
-not on the tick grid into its neighbour. The differential fuzzer never caught
-it because it only ever generated tick-aligned prices. The end-to-end
-comparison found it immediately.
+Under WSL2 the kernel prints `Marking TSC unstable due to running on Hyper-V`
+and hides the `constant_tsc` and `nonstop_tsc` flags, because Hyper-V
+synthesizes CPUID. A harness that trusted those flags would have refused to run
+on a perfectly timeable CPU.
 
-**Gap detection was catastrophically wrong.** 43 dropped datagrams were
-reported as 24,022 gaps and 11.5 billion missing messages: the tracker recorded
-a gap but never advanced past it, so every later packet looked like a fresh
-one. Now exact — 43 drops, 43 gaps, 1,720 missing messages.
+Measuring directly instead showed the tick rate varies by **0.9 parts per
+million** across ten independent windows. It is invariant in practice.
 
-**Two experiments produced nothing, and are reported as nothing.** The receive
-backends (`recv`, `recvmmsg`, `io_uring`, `io_uring`+SQPOLL) all show a mean
-batch size of **1.00 datagrams per call**, so every batching mechanism is being
-measured with its reason for existing switched off. On this workload the
-receive path is never the bottleneck.
+Worse, calibration caught a **6.5% systematic error**: the guest TSC runs at
+2.7595 GHz against a 2.592 GHz nominal, because the hypervisor scales it.
+Deriving nanoseconds from the nominal figure would have put a silent,
+self-consistent, completely invisible error into every latency in the project.
 
-**A Linux trap worth knowing.** `recvmmsg`'s timeout is only checked *between*
-datagrams, never before the first — on a silent feed it blocks forever no
-matter what timespec you pass. The engine hung at shutdown until `SO_RCVTIMEO`
-was also set.
+### The simulator was the thing being measured
+
+Generating messages inside the send loop made the sender miss its schedule by
+up to **12 ms**, then burst to catch up. The engine reported a p50 of 36 µs
+against a 4 µs floor.
+
+That latency was real — it just belonged to the generator, not the engine. The
+whole message stream is now built *before* the timed loop starts, which does
+nothing but pace and `sendto`.
+
+### A result that did not survive repetition
+
+One early run showed the mutex queue beating the lock-free ring by **2.8× at
+p99.9** — that busy-polling trades tail behaviour for median. A striking,
+counterintuitive, very publishable finding.
+
+It came from the run above, where the tail being measured was the simulator's.
+Three repetitions with a corrected generator reversed it completely. **A single
+run is not a result.**
+
+### The fuzzer tested the happy path twice
+
+The direct-mapped book finds a level with `(price - base) / tick`. Integer
+division silently merges any price *not* on the tick grid into its neighbour —
+the book reports one price level where the feed described two.
+
+The differential fuzzer never caught this, because it only ever generated
+tick-aligned prices. It was testing the implementation against exactly the
+input the implementation assumed. The end-to-end comparison against the
+simulator found it in one run.
+
+Fixed in three places: the generator now snaps to the tick grid (as real venues
+require above $1), the book verifies alignment and routes anything unaligned to
+an exact path so it is *slower rather than wrong*, and the fuzzer now emits
+misaligned prices one time in eight.
+
+### Gap detection was off by six orders of magnitude
+
+43 deliberately dropped datagrams were reported as **24,022 gaps** and
+**11,559,403,326 missing messages**.
+
+The tracker recorded a gap but never advanced its expectation past it, so every
+later packet was compared against a sequence number that had stopped moving and
+looked like a fresh gap. The comment claimed a recovery path would resynchronize;
+no such caller existed.
+
+Now exact: 43 drops → 43 gaps → 1,720 missing messages.
+
+### io_uring was starving itself
+
+One SQPOLL run reported a sequence gap and a book mismatch while kernel drops
+stayed at **zero** — a self-contradictory combination, since a packet the
+kernel was never asked for cannot be dropped by the kernel.
+
+The backend keeps 64 receive buffers in flight and re-arms each on completion.
+`arm()` fetched a submission-queue entry and, if the queue happened to be full,
+returned silently — permanently retiring that slot. Each failure shrank the
+pool of posted receives until the backend had starved itself, and the packets
+it never asked for appeared downstream as gaps.
+
+### A Linux trap worth knowing
+
+`recvmmsg`'s timeout argument is only checked **between** received datagrams,
+never before the first one. On a silent feed it blocks forever no matter what
+timespec you pass. The engine hung indefinitely at shutdown until
+`SO_RCVTIMEO` was also set on the socket.
+
+---
 
 ## Correctness
 
-Performance claims are worthless without this, so it gates the measurements
-rather than following them.
+Performance claims are worthless without this, so it **gates** the
+measurements rather than following them.
 
-- **End-to-end ground truth.** The simulator maintains its own book as it
-  generates. Every run compares the engine's reconstruction against it — 10,761
-  price levels across 64 symbols, byte-identical, or the run fails.
-- **Differential fuzzing.** ~870,000 randomly generated but always-valid
-  operations replayed through both the optimized book and the naive `std::map`
-  reference, asserting identical state after every single one. The two share no
-  code.
-- **Sanitizers.** All suites clean under ThreadSanitizer (which validates the
-  lock-free ring's memory ordering) and AddressSanitizer + UBSan, including the
-  engine and simulator binaries running end to end.
+**End-to-end ground truth.** The simulator maintains its own copy of the book
+as it generates. Every run compares the engine's reconstruction against it —
+12,772 price levels across 64 symbols, byte-identical, or the run fails.
+
+**Differential fuzzing.** About 870,000 randomly generated but always-valid
+operations replayed through *both* the optimized book and the naive `std::map`
+reference, asserting identical state after every single operation. The two
+implementations share no code. For them to agree, both have to be right.
+
+This is also what found a bug in the *reference* implementation:
+`cancel_shares` never decremented a level's order count when a partial cancel
+consumed the whole order. The end-to-end check could not see it, because both
+the simulator and the engine were running the same buggy code.
+
+**Sanitizers.** All five suites run clean under ThreadSanitizer — which is the
+only thing that actually validates the lock-free ring's memory ordering, since
+on x86's strong model a missing release barrier usually still works — and under
+AddressSanitizer + UBSan. The `feedsim` and `bookengine` binaries themselves
+also run clean end-to-end under ASan with matching books.
+
+```
+$ bash scripts/check_all.sh
+
+=== Release build (warnings are failures) ===
+  PASS clean build, no warnings
+=== Unit and differential tests (Release) ===
+  PASS 100% tests passed, 0 tests failed out of 5
+=== ThreadSanitizer ===
+  PASS no data races
+=== AddressSanitizer + UndefinedBehaviorSanitizer ===
+  PASS no memory or UB errors
+=== End-to-end book reconstruction ===
+  PASS (12772 price levels across 64 symbols)
+=== Timing capability ===
+  PASS verdict : STABLE - deltas are trustworthy
+       worst deviation    : 1.1 ppm
+       timer overhead     : 34 ticks (13.1 ns)
+
+All checks passed. Measurements from this tree are worth reporting.
+```
+
+The last two figures are re-measured on every run and do move — TSC stability
+has come out between 0.9 and 1.7 ppm, and timer overhead between 8 and 13 ns,
+depending on what else the machine is doing. Both are far below anything this
+project draws a conclusion from, which is the point of printing them.
+
+---
+
+## How it was measured
+
+The part worth probing hardest.
+
+**Open-loop load generation.** Packet *N* is due at `start + N/rate` regardless
+of what the engine is doing. A closed-loop generator — send, wait for the
+consumer, send again — stalls when the consumer stalls and therefore *stops
+sampling exactly the slow period you care about*. That is **coordinated
+omission**, and it is why a great many published latency figures are quietly
+fictional. Schedule misses here are counted and reported, never absorbed.
+
+**The TSC is validated by measurement, not by flags**, calibrated against
+`CLOCK_MONOTONIC`, with the timer's own cost measured and subtracted.
+
+**The measurement floor is stated up front.** Back-to-back timestamp pairs with
+nothing between them:
+
+| | value |
+|---|---|
+| p50 | 8.0 ns |
+| p99.9 | 9.4 ns |
+| **max** | **27.9 µs** |
+
+That maximum is **3,000× the p99.9**, caused by a single scheduler preemption
+between two adjacent instructions. It is the entire argument for reporting
+percentiles instead of averages or maxima, and it sets the honest expectation
+that every tail on this machine contains events the code did not cause.
+
+**Work and waiting are measured separately.** Without that split, the baseline
+looked like a queueing problem. It wasn't — queue wait was under 1 µs and the
+book was simply slow. Two problems with completely different fixes, and
+indistinguishable in the end-to-end number alone.
+
+**Every configuration is run repeatedly**, with the spread reported. The tail
+moves by up to 1.8× between identical runs.
+
+**Run-health columns** — kernel drops, queue drops, gaps, schedule misses — sit
+beside every latency table, so a fast *wrong* run can never be read as a fast
+*right* one.
+
+---
 
 ## Building and running
 
@@ -148,20 +486,20 @@ cmake --preset release
 cmake --build build/release
 ```
 
-First, check whether this machine can be trusted to measure anything:
+**First, ask whether this machine can be trusted to measure anything:**
 
 ```bash
 ./build/release/bench/tsc_probe
 ```
 
-Then run the engine against a feed and verify the book:
+**Then run the engine against a feed and verify the book:**
 
 ```bash
 sudo bash scripts/enable_multicast_lo.sh   # lo has no MULTICAST flag by default
 bash scripts/run_e2e.sh
 ```
 
-Reproduce the experiments:
+**Reproduce the experiments:**
 
 ```bash
 python3 scripts/run_experiments.py --sweep matrix --reps 3   # book, queue
@@ -169,61 +507,65 @@ python3 scripts/run_experiments.py --sweep rx     --reps 3   # receive backends
 bash scripts/rate_sweep.sh 1000000 2000000 3000000 3500000   # find the ceiling
 ```
 
-Run everything, including sanitizers:
+**Run every check, including sanitizers:**
 
 ```bash
 bash scripts/check_all.sh
 ```
 
-## Measurement methodology
+Useful flags on `bookengine`: `--book fast|naive`, `--queue spsc|mutex`,
+`--rx recv|recvmmsg|iouring|iouring-sqpoll`. On `feedsim`: `--rate`,
+`--duration`, `--symbols`, `--drop-rate`.
 
-The part an interviewer should probe hardest.
+---
 
-- **Open-loop load generation.** Packet *N* is due at `start + N/rate`
-  regardless of what the engine is doing. A closed-loop generator stalls when
-  the consumer stalls and simply stops sampling the slow period — coordinated
-  omission, and the reason many published latency figures are fiction. Schedule
-  misses are counted and reported, never absorbed.
-- **TSC validated by measurement, not by flags**, calibrated against
-  `CLOCK_MONOTONIC`, with the timer's own cost measured and subtracted.
-- **Measurement floor stated up front**: 8.0 ns p50, 9.4 ns p99.9 on this
-  machine, with a 27.9 µs max caused by a single preemption — 3,000× the
-  p99.9, and the entire argument for percentiles over averages.
-- **Latency split into work and queue wait**, so "the book is slow" and "the
-  consumer could not get to it" are never confused.
-- **Every configuration run repeatedly**, with the spread reported. The tail
-  moves by up to 1.8× between identical runs; any claimed effect smaller than
-  that is not distinguishable from the machine.
-- **Run-health columns** — kernel drops, queue drops, gaps, schedule misses —
-  reported beside every latency table, because a fast wrong run must never be
-  readable as a fast right one.
-
-## Known limitations
+## Limitations
 
 Stated because they are real, not because they are minor.
 
-- **One laptop, no real NIC, virtualized.** i7-9750HF (6C/12T mobile) under
-  WSL2. No `isolcpus`, no kernel bypass hardware, no tuned network stack. Tail
+- **One laptop, no real NIC, virtualized.** An i7-9750HF (6C/12T mobile) under
+  WSL2 — no `isolcpus`, no kernel-bypass hardware, no tuned network stack. Tail
   latencies contain OS scheduling events that pinning reduces and nothing here
   eliminates.
-- **AF_XDP is not implemented.** `libxdp` is present but the WSL2 virtual NIC
-  (`hv_netvsc`) makes a genuine zero-copy path impractical, and a fake one
-  would be worse than none.
-- **Real ITCH replay is not implemented.** All measurements use synthetic data.
-  Real market bursts at the open and close are exactly where tail latency
-  lives, so these numbers likely understate a real p99.9.
-- **The receive-backend experiment is inconclusive**, for the reasons above.
+- **AF_XDP is not implemented.** `libxdp` is installed, but the WSL2 virtual NIC
+  (`hv_netvsc`) makes a genuine zero-copy path impractical, and a fake one would
+  be worse than none.
+- **All data is synthetic.** Real ITCH replay is not implemented. Real market
+  bursts at the open and close are exactly where tail latency lives, so these
+  numbers likely *understate* a real p99.9.
+- **The receive-backend experiment is inconclusive**, for the reasons given
+  above, and is reported as inconclusive rather than mined for a favourable
+  number.
+- **Huge pages are not yet benchmarked**, and the memory-ordering and
+  branch-hint experiments have not been run.
 
-## Layout
+---
+
+## Repository layout
 
 ```
-include/lob/     order_book.h  ring_buffer.h  itch.h  moldudp64.h  histogram.h
-                 tsc.h  flat_hash_map.h  rx_backend.h  naive_book.h  affinity.h
-src/feedsim/     generator, ITCH encoder, open-loop publisher
-src/engine/      RX thread, book thread, reporting
-src/core/        TSC calibration, histogram, sockets, receive backends
-tests/           differential fuzz, ITCH round trip, ring buffer, sequence tracker
-bench/           tsc_probe
-scripts/         setup, experiments, rate sweep, end-to-end verification
-docs/results/    measurements, with methodology and failures
+include/lob/
+  order_book.h      direct-mapped levels, occupancy bitmap, intrusive queues
+  naive_book.h      std::map reference implementation and fuzzing oracle
+  ring_buffer.h     lock-free SPSC ring, padded, cached opposite indices
+  mutex_queue.h     the mutex + condvar baseline it is compared against
+  itch.h            ITCH 5.0 decoder, template-dispatched
+  itch_encode.h     the exact inverse, for the simulator
+  moldudp64.h       framing and sequence tracking
+  histogram.h       fixed 30 KB log-linear buckets, O(1) allocation-free
+  tsc.h             rdtscp, capability probe, calibration, stability check
+  flat_hash_map.h   open-addressing order_ref -> pool slot
+  rx_backend.h      swappable receive paths
+  affinity.h        pinning and SCHED_FIFO, with honest status reporting
+
+src/feedsim/        generator, encoder, open-loop publisher
+src/engine/         RX thread, book thread, reporting
+src/core/           TSC, histogram, sockets, receive backends
+
+tests/              differential fuzz, ITCH round trip, ring buffer,
+                    sequence tracker, compile smoke
+bench/              tsc_probe
+scripts/            setup, experiments, rate sweep, end-to-end, check_all
+docs/results/       per-experiment write-ups with methodology and failures
+docs/results-page.html   the same results with the distribution plotted
 ```

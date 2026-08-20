@@ -1,0 +1,865 @@
+<title>Wire to Book</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
+
+<style>
+  :root {
+    --ground:   #E8ECEF;
+    --surface:  #F5F7F9;
+    --sunken:   #DDE3E8;
+    --ink:      #0C1216;
+    --muted:    #55636E;
+    --faint:    #7C8B96;
+    --rule:     #C6D0D7;
+    --accent:   #0D6E6B;
+    --accent-soft: rgba(13, 110, 107, 0.13);
+    --contrast: #A85518;
+    --contrast-soft: rgba(168, 85, 24, 0.13);
+    --bad:      #A32020;
+
+    --measure: 66ch;
+    --display: 'Archivo', 'Helvetica Neue', Arial, sans-serif;
+    --body: 'Source Serif 4', Georgia, 'Times New Roman', serif;
+    --mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground:   #0B1013;
+      --surface:  #131B20;
+      --sunken:   #080D10;
+      --ink:      #E2E9ED;
+      --muted:    #8496A2;
+      --faint:    #63757F;
+      --rule:     #24313A;
+      --accent:   #3FB3AC;
+      --accent-soft: rgba(63, 179, 172, 0.16);
+      --contrast: #DE8C43;
+      --contrast-soft: rgba(222, 140, 67, 0.16);
+      --bad:      #E36060;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --ground:   #0B1013;
+    --surface:  #131B20;
+    --sunken:   #080D10;
+    --ink:      #E2E9ED;
+    --muted:    #8496A2;
+    --faint:    #63757F;
+    --rule:     #24313A;
+    --accent:   #3FB3AC;
+    --accent-soft: rgba(63, 179, 172, 0.16);
+    --contrast: #DE8C43;
+    --contrast-soft: rgba(222, 140, 67, 0.16);
+    --bad:      #E36060;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    background: var(--ground);
+    color: var(--ink);
+    font-family: var(--body);
+    font-size: 17px;
+    line-height: 1.62;
+    margin: 0;
+    padding: 0 5vw 8rem;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap { max-width: 78rem; margin: 0 auto; }
+
+  /* ---- masthead ---- */
+
+  header.masthead {
+    padding: 5rem 0 2.5rem;
+    border-bottom: 2px solid var(--ink);
+  }
+
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    font-weight: 500;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 1.4rem;
+  }
+
+  h1 {
+    font-family: var(--display);
+    font-weight: 700;
+    font-size: clamp(2.6rem, 7vw, 4.6rem);
+    line-height: 0.98;
+    letter-spacing: -0.028em;
+    margin: 0 0 1.2rem;
+    text-wrap: balance;
+  }
+
+  .thesis {
+    font-size: clamp(1.05rem, 2vw, 1.3rem);
+    line-height: 1.5;
+    color: var(--muted);
+    max-width: 46ch;
+    margin: 0 0 2.5rem;
+    text-wrap: pretty;
+  }
+
+  .spec {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 2.2rem;
+    font-family: var(--mono);
+    font-size: 0.76rem;
+    color: var(--faint);
+    letter-spacing: 0.02em;
+  }
+  .spec span strong { color: var(--muted); font-weight: 500; }
+
+  /* ---- headline numbers ---- */
+
+  .numbers {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+    gap: 0;
+    border-bottom: 1px solid var(--rule);
+  }
+  .stat { padding: 2.2rem 2rem 2.2rem 0; border-right: 1px solid var(--rule); }
+  .stat:last-child { border-right: none; }
+  .stat:not(:first-child) { padding-left: 2rem; }
+
+  .stat .value {
+    font-family: var(--display);
+    font-weight: 600;
+    font-size: clamp(2rem, 4.4vw, 2.9rem);
+    line-height: 1;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    display: block;
+    margin-bottom: 0.5rem;
+  }
+  .stat .value em { font-style: normal; color: var(--accent); }
+  .stat .label {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    display: block;
+    line-height: 1.45;
+  }
+
+  /* ---- sections ---- */
+
+  section { padding: 4.5rem 0 0; }
+
+  h2 {
+    font-family: var(--display);
+    font-weight: 600;
+    font-size: clamp(1.5rem, 3vw, 2rem);
+    letter-spacing: -0.018em;
+    line-height: 1.15;
+    margin: 0 0 0.6rem;
+    text-wrap: balance;
+  }
+
+  h3 {
+    font-family: var(--display);
+    font-weight: 600;
+    font-size: 1.08rem;
+    letter-spacing: -0.005em;
+    margin: 2.6rem 0 0.5rem;
+  }
+
+  .lede { color: var(--muted); max-width: var(--measure); margin: 0 0 2rem; }
+
+  p { max-width: var(--measure); margin: 0 0 1.1rem; text-wrap: pretty; }
+
+  a { color: var(--accent); text-underline-offset: 0.18em; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    background: var(--sunken);
+    padding: 0.1em 0.36em;
+    border-radius: 2px;
+  }
+
+  strong { font-weight: 600; }
+
+  /* ---- chart ---- */
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    padding: 1.8rem;
+    margin: 2rem 0;
+  }
+
+  .chart-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1rem;
+    margin-bottom: 1.4rem;
+  }
+  .chart-title {
+    font-family: var(--display);
+    font-weight: 600;
+    font-size: 0.95rem;
+  }
+  .legend { display: flex; gap: 1.4rem; font-family: var(--mono); font-size: 0.74rem; }
+  .legend span { display: flex; align-items: center; gap: 0.45rem; color: var(--muted); }
+  .swatch { width: 0.85rem; height: 0.85rem; border-radius: 2px; display: inline-block; }
+
+  #dist { width: 100%; height: auto; display: block; overflow: visible; }
+  .grid-line { stroke: var(--rule); stroke-width: 1; }
+  .axis-label { font-family: var(--mono); font-size: 10px; fill: var(--faint); }
+  .marker-line { stroke-width: 1.5; stroke-dasharray: 3 3; }
+  .marker-text { font-family: var(--mono); font-size: 10px; font-weight: 600; }
+
+  .chart-note {
+    font-size: 0.85rem;
+    color: var(--muted);
+    margin: 1.2rem 0 0;
+    max-width: 62ch;
+  }
+
+  /* ---- tables ---- */
+
+  .scroll { overflow-x: auto; margin: 1.6rem 0 0.6rem; }
+
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    min-width: 34rem;
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    font-variant-numeric: tabular-nums;
+  }
+  th {
+    text-align: right;
+    font-weight: 500;
+    font-size: 0.68rem;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--faint);
+    padding: 0 0.85rem 0.6rem;
+    border-bottom: 1px solid var(--ink);
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child { text-align: left; padding-left: 0; }
+  td {
+    text-align: right;
+    padding: 0.5rem 0.85rem;
+    border-bottom: 1px solid var(--rule);
+    white-space: nowrap;
+  }
+  tr.best td { color: var(--accent); font-weight: 600; }
+  tr.ref td { color: var(--contrast); }
+  .caption {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--faint);
+    margin: 0.7rem 0 0;
+    max-width: 70ch;
+    line-height: 1.55;
+  }
+
+  /* ---- architecture diagram ---- */
+
+  #arch { width: 100%; height: auto; display: block; }
+  .box { fill: var(--surface); stroke: var(--rule); stroke-width: 1.5; }
+  .box-hot { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; }
+  .arch-label { font-family: var(--display); font-size: 12px; font-weight: 600; fill: var(--ink); }
+  .arch-sub { font-family: var(--mono); font-size: 9.5px; fill: var(--muted); }
+  .arch-tiny { font-family: var(--mono); font-size: 9px; fill: var(--faint); }
+  .flow { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+
+  /* ---- failures ---- */
+
+  .failure {
+    border-left: 3px solid var(--contrast);
+    padding: 0.1rem 0 0.1rem 1.5rem;
+    margin: 2.2rem 0;
+    max-width: calc(var(--measure) + 1.5rem);
+  }
+  .failure h3 { margin-top: 0; }
+  .failure .verdict {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--contrast);
+    display: block;
+    margin-bottom: 0.35rem;
+  }
+  .failure p:last-child { margin-bottom: 0; }
+
+  .wrongnum {
+    font-family: var(--mono);
+    font-weight: 600;
+    color: var(--bad);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---- limitations ---- */
+
+  ul.plain { max-width: var(--measure); padding-left: 1.1rem; margin: 0 0 1.2rem; }
+  ul.plain li { margin-bottom: 0.7rem; }
+
+  footer {
+    margin-top: 5rem;
+    padding-top: 1.8rem;
+    border-top: 1px solid var(--rule);
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    color: var(--faint);
+    line-height: 1.7;
+  }
+
+  @media (max-width: 640px) {
+    body { font-size: 16px; padding: 0 6vw 5rem; }
+    .stat { border-right: none; border-bottom: 1px solid var(--rule); padding: 1.5rem 0; }
+    .stat:not(:first-child) { padding-left: 0; }
+    .stat:last-child { border-bottom: none; }
+    .panel { padding: 1.1rem; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+  }
+</style>
+
+<div class="wrap">
+
+  <header class="masthead">
+    <p class="eyebrow">Order book engine &middot; measured results</p>
+    <h1>Wire to Book</h1>
+    <p class="thesis">
+      An ITCH 5.0 feed handler that rebuilds the limit order book, measured
+      honestly — including the experiments that produced nothing and the
+      measurements that turned out to be wrong.
+    </p>
+    <div class="spec">
+      <span><strong>Machine</strong> i7-9750HF, 6C/12T</span>
+      <span><strong>OS</strong> Ubuntu 24.04 / WSL2</span>
+      <span><strong>Transport</strong> UDP multicast, two processes</span>
+      <span><strong>TSC</strong> 2.7595 GHz, calibrated</span>
+    </div>
+  </header>
+
+  <div class="numbers">
+    <div class="stat">
+      <span class="value"><em>3.0M</em></span>
+      <span class="label">messages/sec sustained<br>zero loss, zero gaps</span>
+    </div>
+    <div class="stat">
+      <span class="value"><em>185</em> ns</span>
+      <span class="label">per message, book update<br>down from 662 ns</span>
+    </div>
+    <div class="stat">
+      <span class="value"><em>3.6&times;</em></span>
+      <span class="label">faster than std::map<br>against 1.8&times; run-to-run spread</span>
+    </div>
+  </div>
+
+  <section>
+    <h2>The distribution, not the average</h2>
+    <p class="lede">
+      Both books processing the same feed at 200,000 msg/s. 25,002 datagrams
+      each, 40 messages per datagram. This is measured data, not an
+      illustration.
+    </p>
+
+    <div class="panel">
+      <div class="chart-head">
+        <span class="chart-title">Book update latency per datagram</span>
+        <div class="legend">
+          <span><i class="swatch" style="background: var(--accent)"></i> Direct-mapped array</span>
+          <span><i class="swatch" style="background: var(--contrast)"></i> std::map</span>
+        </div>
+      </div>
+      <svg id="dist" viewBox="0 0 900 340" role="img"
+           aria-label="Latency distribution comparison. The optimized book's mode sits near 7 microseconds; the std::map book's mode sits near 19 microseconds. Both have long right tails extending past 1 millisecond.">
+      </svg>
+      <p class="chart-note">
+        Logarithmic horizontal axis. The mode shifts left by roughly 2.6&times;,
+        but note that both distributions have a long right tail extending three
+        orders of magnitude past the median — that tail is the entire reason
+        this project reports percentiles rather than an average.
+      </p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Architecture</h2>
+    <p class="lede">
+      Two processes exchanging real datagrams through the kernel. The engine is
+      never fed by a function call pretending to be a network.
+    </p>
+
+    <div class="panel">
+      <svg id="arch" viewBox="0 0 900 300" role="img"
+           aria-label="Architecture diagram. A simulator process publishes ITCH 5.0 messages in MoldUDP64 frames over UDP multicast. The engine process has a pinned receive thread that timestamps packets and pushes them into a lock-free single-producer single-consumer ring, and a pinned book thread that decodes messages, applies them to per-symbol books, and records latency.">
+        <!-- simulator -->
+        <rect class="box" x="8" y="30" width="228" height="94" rx="3"/>
+        <text class="arch-label" x="26" y="56">feedsim</text>
+        <text class="arch-sub" x="26" y="75">ITCH 5.0 encoder</text>
+        <text class="arch-sub" x="26" y="91">open-loop rate control</text>
+        <text class="arch-sub" x="26" y="107">gap / reorder injector</text>
+
+        <!-- wire -->
+        <path class="flow" d="M236 77 H 330" marker-end="url(#arrow)"/>
+        <text class="arch-tiny" x="243" y="66">UDP multicast</text>
+        <text class="arch-tiny" x="243" y="94">MoldUDP64</text>
+
+        <!-- engine outline -->
+        <rect class="box" x="330" y="8" width="562" height="284" rx="3"/>
+        <text class="arch-label" x="348" y="32">bookengine</text>
+
+        <!-- rx thread -->
+        <rect class="box-hot" x="348" y="48" width="228" height="118" rx="3"/>
+        <text class="arch-label" x="364" y="72">RX thread</text>
+        <text class="arch-tiny" x="364" y="90">pinned, core 2</text>
+        <text class="arch-sub" x="364" y="110">recv / recvmmsg / io_uring</text>
+        <text class="arch-sub" x="364" y="127">SO_TIMESTAMPNS</text>
+        <text class="arch-sub" x="364" y="144">rdtscp t0</text>
+
+        <!-- ring -->
+        <rect class="box" x="348" y="188" width="228" height="76" rx="3"/>
+        <text class="arch-label" x="364" y="212">SPSC ring</text>
+        <text class="arch-sub" x="364" y="231">lock-free, padded indices</text>
+        <text class="arch-sub" x="364" y="248">cached opposite index</text>
+
+        <!-- book thread -->
+        <rect class="box-hot" x="646" y="48" width="228" height="216" rx="3"/>
+        <text class="arch-label" x="662" y="72">Book thread</text>
+        <text class="arch-tiny" x="662" y="90">pinned, core 4</text>
+        <text class="arch-sub" x="662" y="112">MoldUDP64 unframe</text>
+        <text class="arch-sub" x="662" y="129">sequence gap check</text>
+        <text class="arch-sub" x="662" y="146">ITCH decode</text>
+        <text class="arch-sub" x="662" y="163">direct-mapped levels</text>
+        <text class="arch-sub" x="662" y="180">bitmap touch scan</text>
+        <text class="arch-sub" x="662" y="197">intrusive FIFO queue</text>
+        <text class="arch-sub" x="662" y="220">rdtscp t1</text>
+        <text class="arch-sub" x="662" y="237">histogram.record()</text>
+
+        <!-- flows -->
+        <path class="flow" d="M462 166 V 188" marker-end="url(#arrow)"/>
+        <path class="flow" d="M576 226 H 610 V 156 H 646" marker-end="url(#arrow)"/>
+
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5"
+                  markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted)"/>
+          </marker>
+        </defs>
+      </svg>
+    </div>
+    <p>
+      The split exists so a slow consumer can never stall the reader. If the
+      book thread falls behind, packets queue or drop in our ring where we can
+      count and attribute them — rather than invisibly inside the kernel.
+      Kernel drops stayed at zero even past the engine's breaking point, which
+      is that design working.
+    </p>
+  </section>
+
+  <section>
+    <h2>Experiment 1 &mdash; the book</h2>
+    <p class="lede">
+      Three repetitions per configuration. Every run re-verified that the
+      reconstructed book was byte-identical to the simulator's ground truth
+      before any timing was recorded.
+    </p>
+
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Book</th><th>p50</th><th>p90</th><th>p99</th>
+            <th>p99.9</th><th>p99.99</th><th>per msg</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="best">
+            <td>Direct-mapped array</td>
+            <td>7.4 &micro;s</td><td>11.6 &micro;s</td><td>28.5 &micro;s</td>
+            <td>57.9 &micro;s</td><td>171 &micro;s</td><td>185 ns</td>
+          </tr>
+          <tr class="ref">
+            <td>std::map</td>
+            <td>26.5 &micro;s</td><td>40.3 &micro;s</td><td>77.3 &micro;s</td>
+            <td>197.5 &micro;s</td><td>413 &micro;s</td><td>662 ns</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="caption">
+      Run-to-run spread on p99.9 is 1.4&ndash;1.8&times;. The 3.4&times;
+      difference is comfortably outside it. Anything smaller would not be.
+    </p>
+
+    <p>
+      The win is <strong>memory layout, not algorithms</strong>. Both designs
+      are O(1) or O(log n) with small constants at these depths. The naive one
+      simply pays two or three dependent cache misses before it has even
+      located the level to modify — on a workload where cancels and deletes,
+      which must first <em>find</em> an existing order, are 40% of traffic.
+    </p>
+  </section>
+
+  <section>
+    <h2>Experiment 2 &mdash; the handoff</h2>
+
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Queue</th><th>Book</th><th>p50</th><th>p90</th>
+            <th>p99</th><th>p99.9</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="best">
+            <td>Lock-free SPSC</td><td>fast</td>
+            <td>8.1 &micro;s</td><td>12.9 &micro;s</td><td>37.0 &micro;s</td><td>176 &micro;s</td>
+          </tr>
+          <tr>
+            <td>Lock-free SPSC</td><td>naive</td>
+            <td>27.7 &micro;s</td><td>43.1 &micro;s</td><td>98.6 &micro;s</td><td>449 &micro;s</td>
+          </tr>
+          <tr>
+            <td>Mutex + condvar</td><td>fast</td>
+            <td>33.5 &micro;s</td><td>56.0 &micro;s</td><td>110 &micro;s</td><td>301 &micro;s</td>
+          </tr>
+          <tr class="ref">
+            <td>Mutex + condvar</td><td>naive</td>
+            <td>53.9 &micro;s</td><td>90.2 &micro;s</td><td>175 &micro;s</td><td>386 &micro;s</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="caption">
+      End to end: kernel receive timestamp to book updated, queue wait included.
+    </p>
+
+    <p>
+      4.1&times; at p50 with the same book. The mutex path cannot do better,
+      because every packet requires a futex wake and a scheduler decision before
+      the consumer can touch it — a cost paid on every message regardless of
+      load. Its floor is 25 &micro;s; the lock-free floor is 4.4 &micro;s.
+    </p>
+    <p>
+      A useful sanity check sits in this table: the <em>book work</em> figures
+      barely differ between queues (7.4 vs 8.7 &micro;s). The queue should not
+      change how long the book takes, only how long a packet waits to reach it.
+    </p>
+  </section>
+
+  <section>
+    <h2>Throughput ceiling</h2>
+    <p class="lede">
+      Rate swept until the engine stopped keeping up.
+    </p>
+
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Requested</th><th>Achieved</th><th>Mean batch</th>
+            <th>Kernel drops</th><th>Queue drops</th><th>Gaps</th><th>Book p50</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>1,000,000</td><td>1,000,003</td><td>1.06</td><td>0</td><td>0</td><td>0</td><td>6.4 &micro;s</td></tr>
+          <tr><td>2,000,000</td><td>1,999,995</td><td>1.20</td><td>0</td><td>0</td><td>0</td><td>5.9 &micro;s</td></tr>
+          <tr><td>2,500,000</td><td>2,499,996</td><td>1.82</td><td>0</td><td>0</td><td>0</td><td>5.8 &micro;s</td></tr>
+          <tr class="best"><td>3,000,000</td><td>3,000,007</td><td>1.80</td><td>0</td><td>0</td><td>0</td><td>6.0 &micro;s</td></tr>
+          <tr class="ref"><td>3,500,000</td><td>3,499,958</td><td>1.79</td><td>0</td><td>2,309</td><td>465</td><td>7.8 &micro;s</td></tr>
+          <tr class="ref"><td>4,000,000</td><td>3,999,987</td><td>1.80</td><td>0</td><td>2,277</td><td>197</td><td>8.4 &micro;s</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="caption">
+      Kernel drops remain zero past the breaking point: the socket is never the
+      bottleneck, the book thread is. Queue drops produce sequence gaps, and
+      those gaps are ours — reported separately so they can never be mistaken
+      for the feed's.
+    </p>
+  </section>
+
+  <section>
+    <h2>What was wrong</h2>
+    <p class="lede">
+      The measurement was wrong before the code was. These are kept because a
+      wrong measurement that produces a plausible-looking result is the more
+      useful lesson.
+    </p>
+
+    <div class="failure">
+      <span class="verdict">The platform lied about the clock</span>
+      <p>
+        Under WSL2 the kernel prints <code>Marking TSC unstable due to running
+        on Hyper-V</code> and hides <code>constant_tsc</code> and
+        <code>nonstop_tsc</code>, because Hyper-V synthesizes CPUID. A harness
+        that trusted those flags would refuse to run on a perfectly timeable
+        CPU. Measuring directly showed the tick rate varies by
+        <strong>0.9 parts per million</strong> across ten windows.
+      </p>
+      <p>
+        Worse, calibration caught a <strong>6.5% systematic error</strong>: the
+        guest TSC runs at 2.7595 GHz against a 2.592 GHz nominal. Deriving
+        nanoseconds from the nominal figure would have been silently,
+        self-consistently wrong in every number on this page.
+      </p>
+    </div>
+
+    <div class="failure">
+      <span class="verdict">The simulator was the thing being measured</span>
+      <p>
+        Generating messages inside the send loop made the sender miss its
+        schedule by up to <span class="wrongnum">12 ms</span>, then burst to
+        catch up. The engine reported a p50 of 36 &micro;s against a 4 &micro;s
+        floor. That latency was real — it just belonged to the generator. The
+        entire stream is now built before the timed loop starts.
+      </p>
+    </div>
+
+    <div class="failure">
+      <span class="verdict">A result that did not survive repetition</span>
+      <p>
+        One early run showed the mutex queue beating the lock-free ring by
+        <strong>2.8&times; at p99.9</strong> — that busy-polling trades tail
+        behaviour for median. A striking, publishable finding.
+      </p>
+      <p>
+        It came from the run above, where the tail being measured was the
+        simulator's. Three repetitions with a corrected generator reversed it
+        entirely. A single run is not a result.
+      </p>
+    </div>
+
+    <div class="failure">
+      <span class="verdict">The fuzzer tested the happy path twice</span>
+      <p>
+        The direct-mapped book locates a level with
+        <code>(price - base) / tick</code>. Integer division silently merges any
+        price not on the tick grid into its neighbour — the book reports one
+        price level where the feed described two. The differential fuzzer never
+        caught it, because it only ever generated tick-aligned prices. The
+        end-to-end comparison against the simulator found it immediately.
+      </p>
+    </div>
+
+    <div class="failure">
+      <span class="verdict">Gap detection was off by six orders of magnitude</span>
+      <p>
+        43 deliberately dropped datagrams were reported as
+        <span class="wrongnum">24,022</span> gaps and
+        <span class="wrongnum">11,559,403,326</span> missing messages. The
+        tracker recorded a gap but never advanced its expectation past it, so
+        every later packet looked like a fresh one. Now exact: 43 drops, 43
+        gaps, 1,720 missing messages.
+      </p>
+    </div>
+
+    <div class="failure">
+      <span class="verdict">Two experiments produced nothing</span>
+      <p>
+        Four receive backends — <code>recv</code>, <code>recvmmsg</code>,
+        <code>io_uring</code>, and <code>io_uring</code>+SQPOLL — all show a
+        mean batch size of <strong>1.00 datagrams per call</strong>. Every
+        batching mechanism was measured with its entire reason for existing
+        switched off. On this workload the receive path is never the
+        bottleneck, so replacing it cannot help.
+      </p>
+      <p>
+        Reporting <code>io_uring</code> as "1.8&times; better at p99.9" would be
+        true of the numbers and completely misleading about the cause.
+      </p>
+    </div>
+
+    <div class="failure">
+      <span class="verdict">A Linux trap worth knowing</span>
+      <p>
+        <code>recvmmsg</code>'s timeout is only checked <em>between</em>
+        datagrams, never before the first. On a silent feed it blocks forever no
+        matter what timespec you pass. The engine hung indefinitely at shutdown
+        until <code>SO_RCVTIMEO</code> was also set.
+      </p>
+    </div>
+  </section>
+
+  <section>
+    <h2>How it was measured</h2>
+
+    <h3>Open-loop load generation</h3>
+    <p>
+      Packet <em>N</em> is due at <code>start + N/rate</code> regardless of what
+      the engine is doing. A closed-loop generator stalls when the consumer
+      stalls and simply stops sampling the slow period — coordinated omission,
+      and the reason many published latency figures are fiction. Schedule
+      misses are counted and reported, never absorbed.
+    </p>
+
+    <h3>The measurement floor, stated up front</h3>
+    <p>
+      Back-to-back timestamp pairs with nothing between them: <strong>8.0 ns at
+      p50, 9.4 ns at p99.9</strong> — and a <strong>27.9 &micro;s maximum</strong>
+      caused by a single scheduler preemption. That maximum is 3,000&times; the
+      p99.9, and it is the entire argument for reporting percentiles instead of
+      averages or maxima.
+    </p>
+
+    <h3>Work and waiting, separated</h3>
+    <p>
+      Latency is recorded twice: the work alone, and the work plus queue wait.
+      Without that split the baseline looked like a queueing problem. It was
+      not — queue wait was under 1 &micro;s, and the book was simply slow.
+    </p>
+
+    <h3>Correctness gates the numbers</h3>
+    <p>
+      The simulator maintains its own book as it generates. Every run compares
+      the engine's reconstruction against it — byte-identical, or the run fails.
+      Separately, ~870,000 randomly generated operations are replayed through
+      both the optimized book and the naive reference, which share no code,
+      asserting identical state after every one. All suites run clean under
+      ThreadSanitizer and AddressSanitizer.
+    </p>
+  </section>
+
+  <section>
+    <h2>Limitations</h2>
+    <p class="lede">Stated because they are real, not because they are minor.</p>
+    <ul class="plain">
+      <li>
+        <strong>One laptop, no real NIC, virtualized.</strong> A mobile i7 under
+        WSL2 with no <code>isolcpus</code>, no kernel-bypass hardware and no
+        tuned network stack. Tail latencies contain OS scheduling events that
+        pinning reduces and nothing here eliminates.
+      </li>
+      <li>
+        <strong>AF_XDP is not implemented.</strong> The WSL2 virtual NIC makes a
+        genuine zero-copy path impractical, and a fake one would be worse than
+        none.
+      </li>
+      <li>
+        <strong>All data is synthetic.</strong> Real market bursts at the open
+        and close are exactly where tail latency lives, so these numbers likely
+        understate a real p99.9.
+      </li>
+      <li>
+        <strong>The receive-backend experiment is inconclusive</strong> and is
+        reported as such rather than mined for a favourable number.
+      </li>
+    </ul>
+  </section>
+
+  <footer>
+    C++23 &middot; ~5,000 lines &middot; GCC 13 &middot; CMake + Ninja<br>
+    Correctness verified by differential fuzzing against an independent
+    reference implementation, end-to-end ground-truth comparison, and both
+    sanitizers.
+  </footer>
+
+</div>
+
+<script>
+  // Measured bucket counts, re-binned to four bins per octave. Both runs used
+  // the same seed, rate and duration; only the book differs.
+  const DATA = {
+    fast: [[4096,6],[4871,135],[5793,1581],[6889,8657],[8192,6217],[9742,3404],
+           [11585,1817],[13777,1003],[16384,562],[19484,417],[23171,357],
+           [27555,349],[32768,152],[38968,126],[46341,50],[55109,40],[65536,26],
+           [77936,16],[92682,7],[110218,7],[131072,8],[155872,8],[185364,5],
+           [220436,5],[262144,5],[311744,6],[370728,10],[440872,11],[524288,2],
+           [1482910,1],[1763488,1],[2097152,7],[2493948,4]],
+    naive: [[4096,6],[4871,20],[5793,43],[6889,118],[8192,229],[9742,347],
+            [11585,601],[13777,1951],[16384,6044],[19484,5263],[23171,3559],
+            [27555,1970],[32768,1416],[38968,967],[46341,717],[55109,519],
+            [65536,396],[77936,286],[92682,167],[110218,109],[131072,84],
+            [155872,53],[185364,35],[220436,26],[262144,13],[311744,16],
+            [370728,9],[440872,9],[524288,12],[623487,4],[741455,4],[881744,2],
+            [1048576,2],[1246974,3],[1482910,1],[1763488,1]]
+  };
+  const P50 = { fast: 7407, naive: 19193 };
+
+  const W = 900, H = 340;
+  const M = { top: 14, right: 16, bottom: 40, left: 44 };
+  const plotW = W - M.left - M.right;
+  const plotH = H - M.top - M.bottom;
+
+  const XMIN = Math.log10(4000), XMAX = Math.log10(3.2e6);
+  const x = ns => M.left + (Math.log10(ns) - XMIN) / (XMAX - XMIN) * plotW;
+
+  const maxCount = Math.max(
+    ...DATA.fast.map(d => d[1]), ...DATA.naive.map(d => d[1]));
+  const y = c => M.top + plotH - (c / maxCount) * plotH;
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.getElementById('dist');
+  const el = (name, attrs, text) => {
+    const n = document.createElementNS(NS, name);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    if (text !== undefined) n.textContent = text;
+    svg.appendChild(n);
+    return n;
+  };
+
+  // Gridlines and axis, at decade and half-decade steps that a reader can
+  // actually name: 5us, 10us, 50us and so on.
+  const TICKS = [
+    [5e3, '5 µs'], [1e4, '10 µs'], [2e4, '20 µs'],
+    [5e4, '50 µs'], [1e5, '100 µs'], [2e5, '200 µs'],
+    [5e5, '500 µs'], [1e6, '1 ms'], [2e6, '2 ms']
+  ];
+  for (const [ns, label] of TICKS) {
+    const px = x(ns);
+    el('line', { class: 'grid-line', x1: px, y1: M.top, x2: px, y2: M.top + plotH });
+    el('text', { class: 'axis-label', x: px, y: H - 22, 'text-anchor': 'middle' }, label);
+  }
+  el('line', { class: 'grid-line', x1: M.left, y1: M.top + plotH,
+               x2: M.left + plotW, y2: M.top + plotH });
+  el('text', { class: 'axis-label', x: M.left, y: H - 6 }, 'datagram latency, log scale');
+  el('text', { class: 'axis-label', x: M.left - 8, y: M.top + 8,
+               'text-anchor': 'end' }, 'count');
+
+  // Smooth the polyline slightly so the curves read as distributions rather
+  // than as 33 straight segments.
+  function path(points) {
+    const pts = points.map(([ns, c]) => [x(ns), y(c)]);
+    let d = `M ${M.left} ${M.top + plotH} L ${pts[0][0]} ${pts[0][1]}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [x0, y0] = pts[i], [x1, y1] = pts[i + 1];
+      const mx = (x0 + x1) / 2;
+      d += ` C ${mx} ${y0}, ${mx} ${y1}, ${x1} ${y1}`;
+    }
+    d += ` L ${pts[pts.length - 1][0]} ${M.top + plotH} Z`;
+    return d;
+  }
+
+  for (const [key, colour] of [['naive', 'var(--contrast)'], ['fast', 'var(--accent)']]) {
+    el('path', {
+      d: path(DATA[key]),
+      fill: key === 'fast' ? 'var(--accent-soft)' : 'var(--contrast-soft)',
+      stroke: colour, 'stroke-width': 2, 'stroke-linejoin': 'round'
+    });
+  }
+
+  // Median markers, labelled, because the mode shift is the headline.
+  for (const [key, colour, anchor] of [
+    ['fast', 'var(--accent)', 'end'], ['naive', 'var(--contrast)', 'start']]) {
+    const px = x(P50[key]);
+    el('line', { class: 'marker-line', stroke: colour,
+                 x1: px, y1: M.top, x2: px, y2: M.top + plotH });
+    el('text', {
+      class: 'marker-text', fill: colour, x: anchor === 'end' ? px - 6 : px + 6,
+      y: M.top + 12, 'text-anchor': anchor
+    }, `p50 ${(P50[key] / 1000).toFixed(1)} µs`);
+  }
+</script>
