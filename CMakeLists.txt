@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(lob_engine LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)  # std::byteswap, needed by the ITCH decoder
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)

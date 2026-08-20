@@ -36,5 +36,7 @@ echo "--- cores ---"; nproc
 echo "--- huge pages (experiment 9) ---"
 grep -E 'HugePages_Total|Hugepagesize' /proc/meminfo || true
 echo
-echo "If constant_tsc or nonstop_tsc is MISSING, the latency numbers this"
-echo "project publishes are not trustworthy and the harness will refuse to run."
+echo "constant_tsc/nonstop_tsc are routinely MISSING under WSL2: Hyper-V"
+echo "synthesizes CPUID, so the flags are hidden even on hardware that has"
+echo "the feature. That is not a verdict either way -- run bench/tsc_probe,"
+echo "which measures TSC stability directly instead of trusting the flags."

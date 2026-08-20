@@ -1,6 +1,7 @@
 #include "lob/tsc.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cpuid.h>
 #include <array>
@@ -67,9 +68,7 @@ Capabilities probe_capabilities() {
   std::ifstream cs("/sys/devices/system/clocksource/clocksource0/current_clocksource");
   if (cs) {
     std::getline(cs, caps.clocksource);
-    while (!caps.clocksource.empty() &&
-           (caps.clocksource.back() == '
-' || caps.clocksource.back() == ' '))
+    while (!caps.clocksource.empty() && std::isspace(static_cast<unsigned char>(caps.clocksource.back())))
       caps.clocksource.pop_back();
   }
 
