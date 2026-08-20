@@ -1,0 +1,6 @@
+{
+  "mutex-fast-recvmmsg": 10596.25,
+  "mutex-naive-recvmmsg": 20188.85,
+  "spsc-fast-recvmmsg": 6531.1,
+  "spsc-naive-recvmmsg": 16024.150000000001
+}

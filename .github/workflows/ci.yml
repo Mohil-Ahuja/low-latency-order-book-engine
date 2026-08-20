@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: Build and test
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-13 cmake ninja-build libgtest-dev liburing-dev
+
+      # Warnings are treated as failures here rather than via -Werror, so a
+      # local build stays usable while CI still refuses to let one land.
+      - name: Build (Release)
+        run: |
+          cmake --preset release
+          cmake --build build/release 2>&1 | tee build.log
+          if grep -qiE '\bwarning\b' build.log; then
+            echo "::error::build produced warnings"
+            grep -iE '\bwarning\b' build.log
+            exit 1
+          fi
+
+      - name: Unit and differential tests
+        run: ctest --test-dir build/release --output-on-failure
+
+      # The lock-free ring's memory ordering is invisible to ordinary testing:
+      # on x86's strong model a missing release barrier usually still works.
+      # TSan is the only thing that actually checks it.
+      #
+      # Ubuntu 24.04 ships vm.mmap_rnd_bits=32, which is more entropy than
+      # TSan's shadow mapping tolerates -- it aborts before running a test.
+      - name: ThreadSanitizer
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          cmake --preset tsan
+          cmake --build build/tsan
+          cd build/tsan && setarch -R ctest --output-on-failure
+
+      - name: AddressSanitizer + UBSan
+        run: |
+          cmake --preset asan
+          cmake --build build/asan
+          cd build/asan && setarch -R ctest --output-on-failure
+
+      # Proves the whole program rebuilds the book correctly from real
+      # datagrams on a real socket, which no unit test covers.
+      - name: End-to-end book reconstruction
+        run: |
+          sudo bash scripts/enable_multicast_lo.sh
+          RATE=100000 DURATION=3 bash scripts/run_e2e.sh
+
+  latency-regression:
+    name: Latency regression
+    runs-on: ubuntu-24.04
+    # A shared CI runner is virtualized, unpinned, and noisy-neighboured. Its
+    # absolute latencies are meaningless and its tail is dominated by other
+    # tenants. This job exists to catch a change that makes the engine
+    # dramatically slower -- a 3x regression, not a 3% one -- and the threshold
+    # is deliberately loose because pretending otherwise would produce a test
+    # that fails at random and gets ignored within a week.
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-13 cmake ninja-build libgtest-dev liburing-dev python3
+
+      - name: Build
+        run: |
+          cmake --preset release
+          cmake --build build/release
+
+      - name: Measure
+        run: |
+          sudo bash scripts/enable_multicast_lo.sh
+          python3 scripts/run_experiments.py \
+            --sweep matrix --reps 2 --rate 100000 --duration 3 \
+            --markdown bench/out/ci-matrix.md
+
+      - name: Check against committed baseline
+        run: python3 scripts/check_regression.py --results bench/out/results.json
+
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: latency-measurements
+          path: |
+            bench/out/ci-matrix.md
+            bench/out/results.json
+            bench/out/*.csv
