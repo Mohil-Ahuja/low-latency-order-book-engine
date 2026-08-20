@@ -1,0 +1,20 @@
+find_package(GTest QUIET)
+
+if(NOT GTest_FOUND)
+  message(WARNING "GTest not found: unit tests will not be built. Install libgtest-dev.")
+  return()
+endif()
+
+# compile_smoke exists to catch syntax and template errors in the header-only
+# hot path, which is otherwise only instantiated where it happens to be used.
+add_executable(compile_smoke compile_smoke.cpp)
+target_link_libraries(compile_smoke PRIVATE lob_core GTest::gtest_main)
+add_test(NAME compile_smoke COMMAND compile_smoke)
+
+add_executable(itch_roundtrip itch_roundtrip.cpp)
+target_link_libraries(itch_roundtrip PRIVATE lob_core GTest::gtest_main)
+add_test(NAME itch_roundtrip COMMAND itch_roundtrip)
+
+add_executable(ring_buffer_test ring_buffer_test.cpp)
+target_link_libraries(ring_buffer_test PRIVATE lob_core GTest::gtest_main)
+add_test(NAME ring_buffer COMMAND ring_buffer_test)

@@ -49,17 +49,66 @@ namespace lob::tsc {
 }
 
 struct Capabilities {
+  // Advertised in /proc/cpuinfo. Under a hypervisor these are frequently
+  // absent even on hardware that has the feature, because CPUID is
+  // synthesized by the host.
   bool constant_tsc = false;  // TSC does not vary with P-state
   bool nonstop_tsc  = false;  // TSC does not halt in C-states
   bool rdtscp       = false;
-  std::string cpu_model;
 
-  // The only combination under which published percentiles are meaningful.
-  bool usable() const noexcept { return constant_tsc && nonstop_tsc && rdtscp; }
+  // Read from CPUID directly rather than via the kernel's flag list.
+  // Leaf 0x80000007 EDX bit 8 is the architectural statement of invariance.
+  bool invariant_tsc_cpuid = false;
+  bool hypervisor_present  = false;  // leaf 0x1 ECX bit 31
+
+  std::string cpu_model;
+  std::string clocksource;  // what the kernel itself chose to trust
+
+  // Whether rdtscp can be used at all. Note this is NOT a claim that the
+  // counter is stable -- under WSL2 the kernel marks the TSC unstable and
+  // switches to hyperv_clocksource_tsc_page, and no flag will ever tell us
+  // whether raw deltas are trustworthy. That question is settled empirically
+  // by measure_stability() below, not by inspection.
+  bool can_read_tsc() const noexcept { return rdtscp; }
+
+  // True when the platform attests to invariance by any route.
+  bool attests_invariance() const noexcept {
+    return (constant_tsc && nonstop_tsc) || invariant_tsc_cpuid;
+  }
 };
 
-// Parsed from /proc/cpuinfo flags.
+// Parsed from /proc/cpuinfo, CPUID, and /sys.
 Capabilities probe_capabilities();
+
+// Empirical verification that TSC ticks advance at a fixed rate relative to
+// CLOCK_MONOTONIC.
+//
+// This exists because the platform will not tell us. The method: split a
+// measurement interval into windows, compute ticks-per-nanosecond
+// independently in each, and look at how far the windows disagree. A TSC that
+// is rescaled by the hypervisor, halted in a C-state, or varying with
+// frequency shows up as window-to-window divergence; a genuinely invariant
+// one agrees to within measurement noise.
+//
+// Reported in parts per million so the number can be compared directly
+// against the latencies being measured: at 1 GHz-ish tick rates, 100 ppm of
+// drift over a 100 microsecond sample is 0.01 microseconds -- irrelevant --
+// whereas 5% drift would swamp everything.
+struct StabilityReport {
+  double min_ticks_per_ns = 0.0;
+  double max_ticks_per_ns = 0.0;
+  double mean_ticks_per_ns = 0.0;
+  double max_deviation_ppm = 0.0;  // worst window's deviation from the mean
+  int windows = 0;
+
+  // 1000 ppm (0.1%) is far tighter than any latency conclusion this project
+  // draws, and far looser than the noise floor of the measurement itself.
+  bool stable(double tolerance_ppm = 1000.0) const noexcept {
+    return windows > 0 && max_deviation_ppm <= tolerance_ppm;
+  }
+};
+
+StabilityReport measure_stability(int total_ms = 500, int windows = 10);
 
 class Clock {
  public:
