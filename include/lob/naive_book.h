@@ -65,7 +65,14 @@ class NaiveBook {
     Order& o = *it->second;
     const Shares removed = shares < o.shares ? shares : o.shares;
     o.shares -= removed;
-    apply_delta(o.side, o.price, -static_cast<std::int64_t>(removed), 0);
+    // A partial cancel that happens to consume the whole order removes it from
+    // the level, so the level's order count must drop with it. Omitting this
+    // leaves levels permanently overstating how many orders rest at that price
+    // -- and it is invisible to an end-to-end comparison in which both sides
+    // run this same code, which is exactly why the optimized book is tested
+    // differentially against it rather than only alongside it.
+    const int count_delta = (o.shares == 0) ? -1 : 0;
+    apply_delta(o.side, o.price, -static_cast<std::int64_t>(removed), count_delta);
     if (o.shares == 0) remove_order(it);
   }
 

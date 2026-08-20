@@ -57,7 +57,14 @@ void Generator::advance_price(std::uint16_t symbol) {
   // Clamp well above zero: an unsigned price underflowing would produce a
   // book with levels near 2^32, which is a bug that looks like data.
   const double floor_price = tick * 10.0;
-  mid_[symbol] = static_cast<Price>(std::max(next, floor_price));
+  const auto raw = static_cast<Price>(std::max(next, floor_price));
+
+  // Snap the mid to the tick grid. Real venues prohibit sub-penny quoting
+  // above $1, so an unaligned price is not something a feed handler should be
+  // asked to represent -- and leaving the mid unaligned here made every
+  // generated price unaligned, which is how the direct-mapped book's
+  // tick-alignment assumption first got tested.
+  mid_[symbol] = (raw / cfg_.tick) * cfg_.tick;
 }
 
 Price Generator::choose_price(std::uint16_t symbol, Side side) {

@@ -13,6 +13,7 @@ RATE=${RATE:-200000}
 DURATION=${DURATION:-5}
 SYMBOLS=${SYMBOLS:-64}
 QUEUE=${QUEUE:-spsc}
+BOOK=${BOOK:-fast}
 DROP_RATE=${DROP_RATE:-0}
 SEED=${SEED:-0x5EED1234ABCD0001}
 
@@ -22,14 +23,15 @@ bash "$(dirname "$0")/enable_multicast_lo.sh" >/dev/null 2>&1 || {
     echo "WARNING: could not enable multicast on lo; run as root." >&2
 }
 
-echo "=== engine (queue=$QUEUE) ==="
+echo "=== engine (queue=$QUEUE, book=$BOOK) ==="
 "$BUILD/src/bookengine" \
     --queue "$QUEUE" \
+    --book "$BOOK" \
     --symbols "$SYMBOLS" \
     --idle-timeout 2 \
     --dump "$OUT/engine.book" \
-    --csv "$OUT/latency-$QUEUE.csv" \
-    > "$OUT/engine-$QUEUE.log" 2>&1 &
+    --csv "$OUT/latency-$QUEUE-$BOOK.csv" \
+    > "$OUT/engine-$QUEUE-$BOOK.log" 2>&1 &
 ENGINE_PID=$!
 
 # Let the engine join the multicast group before anything is published;
@@ -48,7 +50,7 @@ echo "=== feedsim (rate=$RATE msg/s, ${DURATION}s, drop=$DROP_RATE) ==="
     | tee "$OUT/feedsim.log"
 
 wait $ENGINE_PID
-cat "$OUT/engine-$QUEUE.log"
+cat "$OUT/engine-$QUEUE-$BOOK.log"
 
 echo
 echo "=== book reconstruction check ==="

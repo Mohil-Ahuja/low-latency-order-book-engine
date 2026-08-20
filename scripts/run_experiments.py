@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""
+Runs the experiment matrix and emits a results table.
+
+Every configuration is run several times, because a single latency run is not
+a result. Percentiles in the tail move between runs on a machine that is also
+running an operating system, and a comparison drawn from one run of each arm
+cannot distinguish a real effect from that movement. Medians across runs are
+reported, with the full spread, so the reader can see how much of any
+difference is signal.
+
+Each run also re-verifies that the reconstructed book matches the simulator's
+ground truth. A configuration that is fast and wrong is not a data point.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import statistics
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+SECTION_RE = re.compile(r"=== (.+?) ===")
+ROW_RE = re.compile(r"^\s*(p[\d.]+|min|max|mean)\s+([\d.]+)\s")
+
+# Quantiles pulled out of the engine's report for the summary table.
+QUANTILES = ["p50", "p90", "p99", "p99.9", "p99.99", "max"]
+
+
+def parse_engine_output(text):
+    """Extract {section: {quantile: nanoseconds}} from the engine's report."""
+    sections = {}
+    current = None
+    for line in text.splitlines():
+        m = SECTION_RE.search(line)
+        if m:
+            current = m.group(1)
+            sections[current] = {}
+            continue
+        if current is None:
+            continue
+        m = ROW_RE.match(line)
+        if m:
+            sections[current][m.group(1)] = float(m.group(2))
+    return sections
+
+
+def scalar(text, pattern, cast=int, default=0):
+    m = re.search(pattern, text)
+    return cast(m.group(1)) if m else default
+
+
+def run_once(build, out_dir, queue, book, rate, duration, symbols, drop_rate, seed):
+    """One engine+simulator pair. Returns a dict of metrics, or None on failure."""
+    engine_log = os.path.join(out_dir, f"engine-{queue}-{book}.log")
+    truth = os.path.join(out_dir, "truth.book")
+    recon = os.path.join(out_dir, "engine.book")
+
+    engine = subprocess.Popen(
+        [os.path.join(build, "src", "bookengine"),
+         "--queue", queue, "--book", book,
+         "--symbols", str(symbols),
+         "--idle-timeout", "2",
+         "--dump", recon],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    # The engine must have joined the group before anything is published, or it
+    # misses the head of the stream and reports a gap the feed never had.
+    time.sleep(1.0)
+
+    sim = subprocess.run(
+        [os.path.join(build, "src", "feedsim"),
+         "--rate", str(rate), "--duration", str(duration),
+         "--symbols", str(symbols), "--seed", str(seed),
+         "--drop-rate", str(drop_rate),
+         "--dump", truth],
+        capture_output=True, text=True)
+
+    engine_out, _ = engine.communicate(timeout=120)
+    with open(engine_log, "w") as f:
+        f.write(engine_out)
+
+    sections = parse_engine_output(engine_out)
+
+    # Correctness gate. With deliberate drops the books are expected to differ,
+    # so the check only applies to a lossless run.
+    correct = None
+    if drop_rate == 0:
+        with open(truth) as a, open(recon) as b:
+            correct = a.read() == b.read()
+
+    return {
+        "queue": queue,
+        "book": book,
+        "correct": correct,
+        "book_apply": sections.get("book-apply (framing + decode + book, no queue wait)", {}),
+        "end_to_end": sections.get(
+            "parse-to-book (rx -> book updated, includes queue wait)", {}),
+        "kernel_drops": scalar(engine_out, r"kernel drops\s*:\s*(\d+)"),
+        "queue_drops": scalar(engine_out, r"queue-full drops\s*:\s*(\d+)"),
+        "gaps": scalar(engine_out, r"sequence gaps\s*:\s*(\d+)"),
+        "messages": scalar(engine_out, r"messages applied\s*:\s*(\d+)"),
+        "sim_behind": scalar(sim.stdout, r"behind schedule\s*:\s*(\d+)"),
+    }
+
+
+def fmt_ns(v):
+    """Nanoseconds, rendered at a scale a reader can compare at a glance."""
+    if v is None:
+        return "-"
+    if v >= 1000:
+        return f"{v / 1000:.1f} us"
+    return f"{v:.0f} ns"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--build", default=os.path.join(ROOT, "build", "release"))
+    ap.add_argument("--out", default=os.path.join(ROOT, "bench", "out"))
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--rate", type=int, default=200000)
+    ap.add_argument("--duration", type=float, default=5.0)
+    ap.add_argument("--symbols", type=int, default=64)
+    ap.add_argument("--drop-rate", type=float, default=0.0)
+    ap.add_argument("--markdown", default=None, help="write a markdown table here")
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+
+    configs = [("spsc", "fast"), ("spsc", "naive"), ("mutex", "fast"), ("mutex", "naive")]
+    results = {}
+
+    for queue, book in configs:
+        runs = []
+        for rep in range(args.reps):
+            print(f"  {queue:>5} / {book:>5}  run {rep + 1}/{args.reps} ...",
+                  end="", flush=True)
+            r = run_once(args.build, args.out, queue, book, args.rate, args.duration,
+                         args.symbols, args.drop_rate,
+                         # A different seed per repetition, so repeated runs
+                         # explore different message streams rather than
+                         # re-measuring the same one.
+                         hex(0x5EED0000 + rep))
+            ok = "ok" if r["correct"] in (True, None) else "BOOK MISMATCH"
+            print(f" p50={fmt_ns(r['book_apply'].get('p50')):>8}  {ok}")
+            runs.append(r)
+        results[(queue, book)] = runs
+
+    lines = []
+
+    def emit(s=""):
+        lines.append(s)
+        print(s)
+
+    emit()
+    emit(f"Configuration: {args.rate:,} msg/s for {args.duration}s across "
+         f"{args.symbols} symbols, {args.reps} repetitions each.")
+    emit()
+
+    for label, key in (("Book work only (no queue wait)", "book_apply"),
+                       ("End to end (rx to book updated)", "end_to_end")):
+        emit(f"### {label}")
+        emit()
+        emit("| queue | book | " + " | ".join(QUANTILES) + " |")
+        emit("|---|---|" + "---|" * len(QUANTILES))
+        for (queue, book), runs in results.items():
+            cells = []
+            for q in QUANTILES:
+                vals = [r[key].get(q) for r in runs if r[key].get(q) is not None]
+                cells.append(fmt_ns(statistics.median(vals)) if vals else "-")
+            emit(f"| {queue} | {book} | " + " | ".join(cells) + " |")
+        emit()
+
+    # Run-to-run spread, so the reader can judge which differences are real.
+    emit("### Run-to-run spread (book work, p99.9)")
+    emit()
+    emit("| queue | book | min | median | max | spread |")
+    emit("|---|---|---|---|---|---|")
+    for (queue, book), runs in results.items():
+        vals = [r["book_apply"].get("p99.9") for r in runs
+                if r["book_apply"].get("p99.9") is not None]
+        if not vals:
+            continue
+        lo, hi = min(vals), max(vals)
+        ratio = hi / lo if lo > 0 else float("inf")
+        emit(f"| {queue} | {book} | {fmt_ns(lo)} | {fmt_ns(statistics.median(vals))} | "
+             f"{fmt_ns(hi)} | {ratio:.1f}x |")
+    emit()
+
+    # Health flags. If any of these are non-zero the latency numbers above
+    # describe a different experiment than the one requested.
+    emit("### Run health")
+    emit()
+    emit("| queue | book | correct | kernel drops | queue drops | gaps | sim behind |")
+    emit("|---|---|---|---|---|---|---|")
+    for (queue, book), runs in results.items():
+        correct = all(r["correct"] in (True, None) for r in runs)
+        emit(f"| {queue} | {book} | {'yes' if correct else 'NO'} | "
+             f"{max(r['kernel_drops'] for r in runs)} | "
+             f"{max(r['queue_drops'] for r in runs)} | "
+             f"{max(r['gaps'] for r in runs)} | "
+             f"{max(r['sim_behind'] for r in runs)} |")
+    emit()
+
+    with open(os.path.join(args.out, "results.json"), "w") as f:
+        json.dump({f"{q}-{b}": runs for (q, b), runs in results.items()}, f, indent=2)
+
+    if args.markdown:
+        with open(args.markdown, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        print(f"markdown written to {args.markdown}")
+
+    all_correct = all(r["correct"] in (True, None)
+                      for runs in results.values() for r in runs)
+    return 0 if all_correct else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

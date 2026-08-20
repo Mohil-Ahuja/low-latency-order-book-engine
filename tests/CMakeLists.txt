@@ -18,3 +18,9 @@ add_test(NAME itch_roundtrip COMMAND itch_roundtrip)
 add_executable(ring_buffer_test ring_buffer_test.cpp)
 target_link_libraries(ring_buffer_test PRIVATE lob_core GTest::gtest_main)
 add_test(NAME ring_buffer COMMAND ring_buffer_test)
+
+# The differential fuzz test is what establishes the optimized book's
+# correctness. It shares no code with the implementation it validates.
+add_executable(differential_fuzz differential_fuzz.cpp)
+target_link_libraries(differential_fuzz PRIVATE lob_core GTest::gtest_main)
+add_test(NAME differential_fuzz COMMAND differential_fuzz)

@@ -31,6 +31,7 @@
 #include "lob/moldudp64.h"
 #include "lob/mutex_queue.h"
 #include "lob/naive_book.h"
+#include "lob/order_book.h"
 #include "lob/net.h"
 #include "lob/ring_buffer.h"
 #include "lob/tsc.h"
@@ -45,6 +46,7 @@ struct Options {
   std::uint16_t port = lob::net::kDefaultPort;
   std::string iface = "127.0.0.1";
   std::string queue = "spsc";  // "spsc" or "mutex"
+  std::string book = "fast";   // "fast" or "naive"
   unsigned symbols = 64;
   double idle_timeout_s = 2.0;  // stop once the feed has been quiet this long
   std::string dump_path;
@@ -59,6 +61,7 @@ struct Options {
                "  --port N          udp port (default %u)\n"
                "  --iface ADDR      interface to join on (default 127.0.0.1)\n"
                "  --queue KIND      spsc | mutex   (experiment 2)\n"
+               "  --book KIND       fast | naive   (experiment 1)\n"
                "  --symbols N       number of books to allocate (default 64)\n"
                "  --idle-timeout S  exit after this many quiet seconds (default 2)\n"
                "  --dump PATH       write reconstructed book state here on exit\n"
@@ -83,6 +86,7 @@ Options parse(int argc, char** argv) {
     else if (a == "--port") o.port = static_cast<std::uint16_t>(std::atoi(need("--port")));
     else if (a == "--iface") o.iface = need("--iface");
     else if (a == "--queue") o.queue = need("--queue");
+    else if (a == "--book") o.book = need("--book");
     else if (a == "--symbols") o.symbols = static_cast<unsigned>(std::atoi(need("--symbols")));
     else if (a == "--idle-timeout") o.idle_timeout_s = std::atof(need("--idle-timeout"));
     else if (a == "--dump") o.dump_path = need("--dump");
@@ -91,19 +95,23 @@ Options parse(int argc, char** argv) {
     else usage(argv[0]);
   }
   if (o.queue != "spsc" && o.queue != "mutex") usage(argv[0]);
+  if (o.book != "fast" && o.book != "naive") usage(argv[0]);
   return o;
 }
 
-// Applies decoded ITCH messages to the per-symbol books.
+// Applies decoded ITCH messages to the per-symbol books. Templated on the
+// book type so both implementations run through identical dispatch code and
+// the comparison isolates the book itself rather than the plumbing.
+template <typename BookT>
 struct BookHandler {
-  std::vector<lob::baseline::NaiveBook>* books = nullptr;
+  std::vector<BookT>* books = nullptr;
 
   std::uint64_t applied = 0;
   std::uint64_t trades = 0;
   std::uint64_t unknown = 0;
   std::uint64_t out_of_range = 0;
 
-  lob::baseline::NaiveBook* book_for(std::uint16_t locate) {
+  BookT* book_for(std::uint16_t locate) {
     if (locate >= books->size()) {
       ++out_of_range;
       return nullptr;
@@ -173,7 +181,8 @@ struct Stats {
 };
 
 // Processes one datagram: framing, sequence tracking, then every message in it.
-void process_packet(const lob::PacketSlot& slot, BookHandler& handler,
+template <typename HandlerT>
+void process_packet(const lob::PacketSlot& slot, HandlerT& handler,
                     lob::mold::SequenceTracker& tracker, Stats& stats) {
   lob::mold::PacketHeader hdr;
   if (!lob::mold::parse_header(slot.data, slot.len, hdr)) return;
@@ -202,7 +211,8 @@ struct Consumer;
 // consumer would add its own wakeup latency to every measurement.
 template <std::size_t Capacity>
 struct Consumer<lob::SpscRing<Capacity>> {
-  static void run(lob::SpscRing<Capacity>& queue, BookHandler& handler,
+  template <typename HandlerT>
+  static void run(lob::SpscRing<Capacity>& queue, HandlerT& handler,
                   lob::mold::SequenceTracker& tracker, Stats& stats,
                   const std::atomic<bool>& stop) {
     while (!stop.load(std::memory_order_relaxed)) {
@@ -236,7 +246,8 @@ struct Consumer<lob::SpscRing<Capacity>> {
 // implementation would.
 template <>
 struct Consumer<lob::MutexQueue> {
-  static void run(lob::MutexQueue& queue, BookHandler& handler,
+  template <typename HandlerT>
+  static void run(lob::MutexQueue& queue, HandlerT& handler,
                   lob::mold::SequenceTracker& tracker, Stats& stats,
                   const std::atomic<bool>& stop) {
     lob::PacketSlot slot{};
@@ -257,7 +268,7 @@ struct Consumer<lob::MutexQueue> {
   }
 };
 
-template <typename QueueT>
+template <typename QueueT, typename BookT>
 int run(const Options& opt, QueueT& queue) {
   lob::net::MulticastReceiver receiver;
   if (auto err = receiver.open(opt.group, opt.port, opt.iface)) {
@@ -266,8 +277,8 @@ int run(const Options& opt, QueueT& queue) {
   }
   receiver.set_recv_timeout(100);
 
-  std::vector<lob::baseline::NaiveBook> books(opt.symbols);
-  BookHandler handler;
+  std::vector<BookT> books(opt.symbols);
+  BookHandler<BookT> handler;
   handler.books = &books;
   lob::mold::SequenceTracker tracker;
   Stats stats;
@@ -326,7 +337,8 @@ int run(const Options& opt, QueueT& queue) {
   const auto clock = lob::tsc::Clock::calibrate(100);
   const std::uint32_t kdrops = receiver.kernel_drops();
 
-  std::printf("\nengine summary (queue=%s)\n", opt.queue.c_str());
+  std::printf("\nengine summary (queue=%s, book=%s)\n",
+              opt.queue.c_str(), opt.book.c_str());
   std::printf("  datagrams received : %" PRIu64 "\n", stats.rx_packets);
   std::printf("  datagrams processed: %" PRIu64 "\n", stats.packets);
   std::printf("  messages applied   : %" PRIu64 "\n", handler.applied);
@@ -401,12 +413,19 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
 
+  // Four combinations, all instantiated, so any pairing can be measured. The
+  // queue and the book are the two axes of the experiment matrix that change
+  // the shape of the hot path rather than just its constants.
   if (opt.queue == "mutex") {
-    lob::MutexQueue queue(8192);
-    return run(opt, queue);
+    static lob::MutexQueue queue(8192);
+    if (opt.book == "naive")
+      return run<lob::MutexQueue, lob::baseline::NaiveBook>(opt, queue);
+    return run<lob::MutexQueue, lob::FastBook>(opt, queue);
   }
   // 2048 slots of 2KB is 4MB. Deliberately smaller than this CPU's 12MB L3:
   // a ring larger than the last-level cache turns every slot touch into a miss.
   static lob::SpscRing<2048> ring;
-  return run(opt, ring);
+  if (opt.book == "naive")
+    return run<lob::SpscRing<2048>, lob::baseline::NaiveBook>(opt, ring);
+  return run<lob::SpscRing<2048>, lob::FastBook>(opt, ring);
 }
