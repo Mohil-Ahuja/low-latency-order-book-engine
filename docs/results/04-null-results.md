@@ -1,8 +1,8 @@
-# Experiments 6, 7 and 9: three null results
+# Experiments 6, 7, 8 and 9: four null results
 
-Cache-line padding, memory ordering, and huge pages. Each is a separate build
-of the same source with one option flipped, seven repetitions per
-configuration, 200,000 msg/s across 64 symbols.
+Cache-line padding, memory ordering, branch hints, and huge pages. Each is a
+separate build of the same source with one option flipped, five to seven
+repetitions per configuration, 200,000 msg/s across 64 symbols.
 
 | config | p50 median | p50 range | p99 median | p99.9 median | huge pages |
 |---|---|---|---|---|---|
@@ -11,13 +11,23 @@ configuration, 200,000 msg/s across 64 symbols.
 | **seq_cst** memory ordering | 8,871 ns | 7,000 – 9,324 | 24,985 ns | 44,901 ns | 0 |
 | **no huge pages** | 8,789 ns | 6,880 – 9,101 | 24,985 ns | 46,218 ns | 0 |
 
-**All four p50 ranges overlap almost completely.** The medians differ by up to
-18%, but every range is roughly 40% wide. None of these three changes produces
-an effect this machine can resolve at this workload.
+A later run including branch hints, five repetitions:
 
-That is the finding. Three experiments, three null results, and they are
-reported as null rather than mined for whichever direction the median happened
-to fall in on the day.
+| config | p50 median | p50 range | p99 median | p99.9 median |
+|---|---|---|---|---|
+| baseline | 10,140 ns | 8,419 – 12,345 | 41,645 ns | 133,266 ns |
+| unpadded | 10,592 ns | 9,868 – 12,131 | 38,748 ns | 114,435 ns |
+| `seq_cst` | 10,049 ns | 9,868 – 11,950 | 39,727 ns | 118,797 ns |
+| no huge pages | 10,502 ns | 9,958 – 11,045 | 39,472 ns | 119,981 ns |
+| **no branch hints** | 10,502 ns | 10,140 – 11,431 | 38,386 ns | 114,435 ns |
+
+**Every p50 range overlaps almost completely.** The medians differ by up to
+18%, but each range is roughly 40% wide. None of these four changes produces an
+effect this machine can resolve at this workload.
+
+That is the finding. Four experiments, four null results, reported as null
+rather than mined for whichever direction the median happened to fall on the
+day.
 
 ## Why the median alone would have lied
 
@@ -90,19 +100,39 @@ not been applied.
 
 Second, even when granted, there is a good reason to expect little: the working
 set the book thread actually touches is the handful of price levels near the
-touch, which fits comfortably in L1. The 12 MB of level arrays are mostly cold.
-TLB coverage matters when you stride across a large region; this workload does
-not.
+touch, which fits comfortably in L1. The level arrays behind them are mostly
+cold. TLB coverage matters when you stride across a large region; this workload
+does not.
 
-## What these three have in common
+## Experiment 8 -- branch hints: null, and predicted in writing first
 
-Each was built as a compile-time switch in the very first commit specifically
-so the comparison would be cheap to run — and then none of them was run until
-the whole project was otherwise finished. When they finally were run, all three
-came back null, and one of them (huge pages) had been silently not applying at
-all.
+`__builtin_expect` on the predictable branches: the order lookup that almost
+always hits, the price that almost always lands inside the window, the pool
+that almost never needs to grow, the message length that is almost never
+malformed.
+
+Baseline 10,140 ns against 10,502 ns without hints -- a 3.5% difference, with
+ranges (8,419-12,345 and 10,140-11,431) that overlap almost entirely.
+
+The prediction was recorded in `include/lob/branch.h` before the measurement
+rather than after, which is the only thing that makes a negative result mean
+anything. The reasoning was that these branches are highly predictable and a
+modern out-of-order core's predictor learns them within a few thousand
+iterations regardless of what the source says; static hints mainly affect code
+layout, and that matters little when the hot loop already fits in cache.
+
+The hints stay in the tree. They cost nothing measurable, they document intent
+for a reader, and on a colder or more branchy path they might matter. What
+they do not do is justify a line in a performance write-up claiming they helped.
+
+## What these four have in common
+
+Each was a compile-time switch, chosen so the comparison would be cheap to run
+— and then none was actually run until the whole project was otherwise
+finished. When they finally were, all four came back null, and one of them
+(huge pages) had been silently not applying at all.
 
 The switches were the easy part. Actually running them, with enough
 repetitions to know whether the answer meant anything, was the part that got
-deferred — and deferring it is how a project ends up with three plausible
+deferred — and deferring it is how a project ends up with four plausible
 numbers in a table that the data does not support.

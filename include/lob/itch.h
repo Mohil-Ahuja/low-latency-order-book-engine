@@ -12,6 +12,8 @@
 // template parameter so the whole dispatch inlines into the book thread.
 //
 #include <bit>
+
+#include "lob/branch.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -196,15 +198,15 @@ inline constexpr std::size_t kHeaderSize = 11;
 // they are reported and skipped rather than treated as corruption.
 template <typename Handler>
 inline std::size_t decode(const std::uint8_t* p, std::size_t len, Handler& h) noexcept {
-  if (len < 12) return 0;  // shortest message (System Event) is 12 bytes
+  if (LOB_UNLIKELY(len < 12)) return 0;  // shortest message is 12 bytes
 
   const auto type = static_cast<MsgType>(static_cast<char>(p[0]));
   const std::size_t need = size_of(type);
-  if (need == 0) {
+  if (LOB_UNLIKELY(need == 0)) {
     h.on_unknown(static_cast<char>(p[0]), len);
     return 0;
   }
-  if (len < need) return 0;
+  if (LOB_UNLIKELY(len < need)) return 0;
 
   switch (type) {
     case MsgType::kAddOrder:

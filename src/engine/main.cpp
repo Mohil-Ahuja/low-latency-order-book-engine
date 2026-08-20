@@ -34,6 +34,7 @@
 #include "lob/naive_book.h"
 #include "lob/order_book.h"
 #include "lob/net.h"
+#include "lob/reorder.h"
 #include "lob/ring_buffer.h"
 #include "lob/rx_backend.h"
 #include "lob/tsc.h"
@@ -228,24 +229,70 @@ struct Stats {
 
 // Processes one datagram: framing, sequence tracking, then every message in it.
 template <typename HandlerT>
-void process_packet(const lob::PacketSlot& slot, HandlerT& handler,
-                    lob::mold::SequenceTracker& tracker, Stats& stats) {
-  lob::mold::PacketHeader hdr;
-  if (!lob::mold::parse_header(slot.data, slot.len, hdr)) return;
-
-  const auto verdict = tracker.observe(hdr);
-  if (verdict.kind == lob::mold::SequenceTracker::Verdict::Kind::kDuplicate) return;
-
-  lob::mold::MessageIterator it(slot.data + lob::mold::kHeaderSize,
-                                slot.len - lob::mold::kHeaderSize);
-  std::uint16_t len = 0;
+void apply_messages(const std::uint8_t* data, std::uint32_t len, HandlerT& handler,
+                    Stats& stats) {
+  lob::mold::MessageIterator it(data + lob::mold::kHeaderSize,
+                                len - lob::mold::kHeaderSize);
+  std::uint16_t msg_len = 0;
   bool truncated = false;
-  while (const std::uint8_t* msg = it.next(len, truncated)) {
-    lob::itch::decode(msg, len, handler);
+  while (const std::uint8_t* msg = it.next(msg_len, truncated)) {
+    lob::itch::decode(msg, msg_len, handler);
     ++stats.messages;
   }
   if (truncated) ++stats.truncated;
   ++stats.packets;
+}
+
+// Processes one datagram: framing, sequence continuity, then every message.
+//
+// A packet that arrives ahead of its turn is held rather than acted on, and
+// released once the packets it was waiting for turn up. Only when the buffer
+// fills is the shortfall declared genuine loss. Without that distinction,
+// io_uring's out-of-order completions -- 64 receives in flight, completed in
+// whatever order the kernel finishes them -- were reported as 68 sequence gaps
+// in a run where all 600,000 datagrams arrived and none were dropped.
+template <typename HandlerT>
+void process_packet(const lob::PacketSlot& slot, HandlerT& handler,
+                    lob::mold::SequenceTracker& tracker, Stats& stats,
+                    lob::ReorderBuffer& reorder) {
+  lob::mold::PacketHeader hdr;
+  if (!lob::mold::parse_header(slot.data, slot.len, hdr)) return;
+
+  using Kind = lob::mold::SequenceTracker::Verdict::Kind;
+  const auto verdict = tracker.classify(hdr);
+
+  if (verdict.kind == Kind::kDuplicate) return;
+
+  if (verdict.kind == Kind::kGap) {
+    // Early, not necessarily lost. Hold it and wait.
+    if (reorder.stash(hdr.sequence, hdr.message_count, slot)) return;
+
+    // The buffer is full, so the packets we are waiting for are not coming.
+    // Give up on them, resynchronize to the oldest thing we are holding, and
+    // let the drain loop below replay everything in order from there.
+    tracker.declare_loss(verdict.missing_count);
+    std::uint64_t lowest = 0;
+    if (reorder.lowest_sequence(lowest) && lowest < hdr.sequence) {
+      tracker.skip_to(lowest);
+    } else {
+      tracker.skip_to(hdr.sequence);
+      apply_messages(slot.data, slot.len, handler, stats);
+      tracker.accept(hdr);
+    }
+  } else {
+    apply_messages(slot.data, slot.len, handler, stats);
+    tracker.accept(hdr);
+  }
+
+  // Whatever was waiting on this packet can now run, and so on transitively.
+  while (auto* held = reorder.take(tracker.expected())) {
+    apply_messages(held->data, held->len, handler, stats);
+    lob::mold::PacketHeader held_hdr{};
+    held_hdr.sequence = held->sequence;
+    held_hdr.message_count = held->count;
+    tracker.accept(held_hdr);
+    reorder.release(held);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +315,7 @@ struct Consumer<lob::SpscRing<Capacity>> {
   template <typename HandlerT>
   static void run(lob::SpscRing<Capacity>& queue, HandlerT& handler,
                   lob::mold::SequenceTracker& tracker, Stats& stats,
-                  const std::atomic<bool>& stop) {
+                  lob::ReorderBuffer& reorder, const std::atomic<bool>& stop) {
     while (!stop.load(std::memory_order_relaxed)) {
       const lob::PacketSlot* slot = queue.peek();
       if (slot == nullptr) {
@@ -282,7 +329,7 @@ struct Consumer<lob::SpscRing<Capacity>> {
       const std::uint64_t rx_tsc = slot->rx_tsc;
 
       const std::uint64_t work_start = lob::tsc::now();
-      process_packet(*slot, handler, tracker, stats);
+      process_packet(*slot, handler, tracker, stats, reorder);
 
       const std::uint64_t done = lob::tsc::now();
       if (stats.past_warmup()) {
@@ -305,13 +352,13 @@ struct Consumer<lob::MutexQueue> {
   template <typename HandlerT>
   static void run(lob::MutexQueue& queue, HandlerT& handler,
                   lob::mold::SequenceTracker& tracker, Stats& stats,
-                  const std::atomic<bool>& stop) {
+                  lob::ReorderBuffer& reorder, const std::atomic<bool>& stop) {
     lob::PacketSlot slot{};
     while (!stop.load(std::memory_order_relaxed)) {
       if (!queue.pop(slot, stop)) continue;
 
       const std::uint64_t work_start = lob::tsc::now();
-      process_packet(slot, handler, tracker, stats);
+      process_packet(slot, handler, tracker, stats, reorder);
 
       const std::uint64_t done = lob::tsc::now();
       if (stats.past_warmup()) {
@@ -344,6 +391,7 @@ int run(const Options& opt, QueueT& queue) {
   BookHandler<BookT> handler;
   handler.books = &books;
   lob::mold::SequenceTracker tracker;
+  lob::ReorderBuffer reorder;
   Stats stats;
   stats.warmup_messages = opt.warmup_messages;
 
@@ -354,7 +402,7 @@ int run(const Options& opt, QueueT& queue) {
     const auto st = lob::affinity::apply(layout.book_core, "lob-book", opt.realtime);
     std::printf("engine: book thread pinned=%s core=%d realtime=%s\n",
                 st.pinned ? "yes" : "no", st.core, st.realtime ? "yes" : "no");
-    Consumer<QueueT>::run(queue, handler, tracker, stats, consumer_stop);
+    Consumer<QueueT>::run(queue, handler, tracker, stats, reorder, consumer_stop);
   });
 
   const auto rx_status = lob::affinity::apply(layout.rx_core, "lob-rx", opt.realtime);
@@ -468,6 +516,11 @@ int run(const Options& opt, QueueT& queue) {
   std::printf("  sequence gaps      : %" PRIu64 " (%" PRIu64 " messages missing)\n",
               tracker.gaps(), tracker.missing_messages());
   std::printf("  duplicates         : %" PRIu64 "\n", tracker.duplicates());
+  // Packets that arrived early and were held until their turn. A non-zero
+  // count here is loss that would have been reported as a gap without the
+  // reorder buffer, which is exactly what io_uring's completion order caused.
+  std::printf("  reordered rescued  : %" PRIu64 " (max %" PRIu64 " held at once)\n",
+              reorder.recovered(), reorder.max_held());
   std::printf("  book state         : %s\n",
               tracker.stale() ? "STALE (messages lost, never recovered)" : "complete");
 

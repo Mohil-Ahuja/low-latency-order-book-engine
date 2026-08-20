@@ -55,7 +55,8 @@ def scalar(text, pattern, cast=int, default=0):
     return cast(m.group(1)) if m else default
 
 
-def run_once(build, out_dir, queue, book, rx, rate, duration, symbols, drop_rate, seed):
+def run_once(build, out_dir, queue, book, rx, rate, duration, symbols, drop_rate,
+             seed, batch=40):
     """One engine+simulator pair. Returns a dict of metrics, or None on failure."""
     engine_log = os.path.join(out_dir, f"engine-{queue}-{book}-{rx}.log")
     truth = os.path.join(out_dir, "truth.book")
@@ -78,6 +79,7 @@ def run_once(build, out_dir, queue, book, rx, rate, duration, symbols, drop_rate
          "--rate", str(rate), "--duration", str(duration),
          "--symbols", str(symbols), "--seed", str(seed),
          "--drop-rate", str(drop_rate),
+         "--batch", str(batch),
          "--dump", truth],
         capture_output=True, text=True)
 
@@ -130,6 +132,10 @@ def main():
     ap.add_argument("--symbols", type=int, default=64)
     ap.add_argument("--drop-rate", type=float, default=0.0)
     ap.add_argument("--markdown", default=None, help="write a markdown table here")
+    ap.add_argument("--batch", type=int, default=40,
+                    help="messages per datagram. Small values raise the PACKET "
+                         "rate for a given message rate, which is what actually "
+                         "stresses the receive path.")
     ap.add_argument("--sweep", choices=["matrix", "rx"], default="matrix",
                     help="matrix: queue x book. rx: receive backends, best book/queue.")
     args = ap.parse_args()
@@ -157,7 +163,7 @@ def main():
                          # A different seed per repetition, so repeated runs
                          # explore different message streams rather than
                          # re-measuring the same one.
-                         hex(0x5EED0000 + rep))
+                         hex(0x5EED0000 + rep), args.batch)
             ok = "ok" if r["correct"] in (True, None) else "BOOK MISMATCH"
             print(f" p50={fmt_ns(r['book_apply'].get('p50')):>8}  {ok}")
             runs.append(r)
@@ -171,7 +177,8 @@ def main():
 
     emit()
     emit(f"Configuration: {args.rate:,} msg/s for {args.duration}s across "
-         f"{args.symbols} symbols, {args.reps} repetitions each.")
+         f"{args.symbols} symbols, {args.batch} messages per datagram "
+         f"({args.rate // args.batch:,} datagrams/s), {args.reps} repetitions each.")
     emit()
 
     for label, key in (("Book work only (no queue wait)", "book_apply"),

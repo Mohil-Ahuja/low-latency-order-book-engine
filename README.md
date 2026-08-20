@@ -218,31 +218,48 @@ Two details matter more than the headline:
   are reported separately so they can never be confused. A handler that
   reported only "465 gaps" would be blaming the network for its own slowness.
 
-### Experiment 5 — receive backends (no winner)
+### Experiment 5 — receive backends
 
-Four ways of getting packets out of the kernel:
+The first attempt produced nothing, and the reason was one column: **mean batch
+size was 1.00 for every backend.** At 40 messages per datagram, 200,000 msg/s is
+only 5,000 *datagrams* per second. `recvmmsg`, `io_uring` and SQPOLL all exist
+to amortize kernel entry across many packets, and all were measured with that
+mechanism switched off. **Message rate and packet rate are different things**,
+and only the second one stresses the receive path.
 
-| Backend | Book p50 | End-to-end p50 | End-to-end p99.9 | **Mean batch** |
+Re-run at one message per datagram -- 120,000 datagrams/s, a 24x higher packet
+rate. All correct, zero drops, zero gaps:
+
+| backend | **mean batch** | book p50 | end-to-end p50 | end-to-end p99.9 |
 |---|---|---|---|---|
-| `recv` | 8.2 µs | 10.0 µs | 409 µs | **1.00** |
-| `recvmmsg` | 10.6 µs | 11.5 µs | 2063 µs | **1.01** |
-| `io_uring` | 9.6 µs | 10.4 µs | 223 µs | **1.00** |
-| `io_uring` + SQPOLL | 10.5 µs | 11.5 µs | 335 µs | **1.00** |
+| `recv` | 1.00 | 362 ns | **611 ns** | **117.3 us** |
+| `recvmmsg` | 2.11 | 481 ns | 1.5 us | 153.5 us |
+| `io_uring` | **28.89** | 359 ns | 2.0 us | 118.7 us |
+| `io_uring` + SQPOLL | 4.19 | 503 ns | 2.5 us | 144.9 us |
 
-**That last column invalidates the rest of the table.**
+**Batching works, and makes latency worse.** `io_uring` retrieves 29x more
+packets per call and is **3.3x slower at p50**. The book work is identical
+(359 vs 362 ns), so the entire difference is waiting: a batch of 29 is handed
+over when the 29th arrives, meaning the first has been sitting in the kernel
+since before the other 28 existed. Batching doesn't make packets arrive sooner
+-- it makes the syscall cheaper by delaying the early ones.
 
-`recvmmsg`, `io_uring` and SQPOLL all exist to amortize the cost of getting
-packets out of the kernel across *many packets at once*. A mean batch size of
-1.00 means every receive call returned exactly one datagram — so all three were
-measured with their entire reason for existing switched off.
+For a feed handler, **the ordinary `recv()` loop is the right default**.
+`io_uring` suits a receiver whose problem is syscall volume rather than
+reaction time. That isn't this program.
 
-On this workload the receive path is never the bottleneck, so replacing it
-cannot help. The honest conclusion is a negative one: **at these rates, on this
-machine, the choice of receive backend does not matter.** Reporting `io_uring`
-as "1.8× better at p99.9" would be true of the numbers and completely
-misleading about the cause.
+**And SQPOLL delivers datagrams out of order.** An early run reported 68
+sequence gaps while receiving all 600,000 datagrams with zero drops anywhere --
+an impossible combination that turned out to be the evidence. With 64 receives
+in flight and a kernel thread draining submissions asynchronously, completions
+bear no relation to arrival order. That exposed a real hole in the *engine*:
+UDP never promised ordering, the plan called for a reorder buffer from the
+start, and it had never been built -- loopback had simply been delivering in
+order. There is one now; against SQPOLL it rescued **326,376 packets** that
+would otherwise have been reported as loss.
 
----
+Full write-up:
+[`docs/results/06-receive-backends-resolved.md`](docs/results/06-receive-backends-resolved.md).
 
 ### Real market data
 
@@ -280,10 +297,10 @@ trades. A further 232,883 messages were of types the book doesn't decode
 Full write-up, including three bugs only real data exposed:
 [`docs/results/05-real-data.md`](docs/results/05-real-data.md).
 
-### Experiments 6, 7 and 9 — three null results
+### Experiments 6, 7, 8 and 9 — four null results
 
-Cache-line padding, memory ordering, and huge pages. Separate builds, one
-option flipped each, **seven repetitions**:
+Cache-line padding, memory ordering, branch hints, and huge pages. Separate
+builds, one option flipped each, five to seven repetitions:
 
 | config | p50 median | p50 range | p99.9 median | huge pages |
 |---|---|---|---|---|
@@ -291,9 +308,10 @@ option flipped each, **seven repetitions**:
 | unpadded — *false sharing* | 7,308 ns | 7,079 – 9,143 | 48,522 ns | 0 |
 | `seq_cst` memory ordering | 8,871 ns | 7,000 – 9,324 | 44,901 ns | 0 |
 | no huge pages | 8,789 ns | 6,880 – 9,101 | 46,218 ns | 0 |
+| no branch hints | 10,502 ns | 10,140 – 11,431 | 114,435 ns | 8,192 kB |
 
 **Every range overlaps almost completely.** The medians differ by up to 18%,
-but each range is ~40% wide. None of these three changes produces an effect
+but each range is ~40% wide. None of these four changes produces an effect
 this machine can resolve.
 
 The first attempt used three repetitions and printed only the median. It gave
@@ -321,6 +339,15 @@ Each null has a reason worth more than the number:
   backed across runs. Before the engine printed `anon huge pages` from
   `/proc/self/smaps_rollup`, this experiment reported a confident 20%
   improvement **from a feature that had not been applied**.
+
+- **Branch hints (8)** — `__builtin_expect` on the branches that are
+  almost always taken one way. 10,140 ns against 10,502 ns without them,
+  ranges overlapping. The prediction was written into `include/lob/branch.h`
+  *before* the measurement, which is the only thing that makes a negative
+  result mean anything: these branches are highly predictable and the
+  hardware predictor learns them regardless of what the source says. The
+  hints stay — they cost nothing and document intent — but they earn no
+  line in a performance claim.
 
 Full write-up: [`docs/results/04-null-results.md`](docs/results/04-null-results.md).
 
@@ -686,11 +713,10 @@ Stated because they are real, not because they are minor.
   open and early trading, which is the burstiest part, but not the close. A
   full day is 3.5-16 GB compressed and the reader loads a bounded prefix so
   that disk I/O never lands on the timed path.
-- **The receive-backend experiment is inconclusive**, for the reasons given
-  above, and is reported as inconclusive rather than mined for a favourable
-  number.
-- **The branch-hint / struct-layout experiment (8) is not implemented.** No
-  switch exists for it, so it has never been run.
+- **Experiment 8 covers branch hints only.** The struct-of-arrays half of that
+  row was not attempted: `Level` is 24 bytes and every field is touched
+  together on an add, so splitting it would spread one cache line across four.
+
 
 ---
 

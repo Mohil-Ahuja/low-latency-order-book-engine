@@ -28,6 +28,7 @@ CONFIGS=(
   "unpadded|-DLOB_RING_PADDED=0 -DLOB_RING_SEQ_CST=0 -DLOB_HUGEPAGES=ON"
   "seq_cst|-DLOB_RING_PADDED=1 -DLOB_RING_SEQ_CST=1 -DLOB_HUGEPAGES=ON"
   "no_hugepages|-DLOB_RING_PADDED=1 -DLOB_RING_SEQ_CST=0 -DLOB_HUGEPAGES=OFF"
+  "no_branch_hints|-DLOB_RING_PADDED=1 -DLOB_RING_SEQ_CST=0 -DLOB_HUGEPAGES=ON -DLOB_BRANCH_HINTS=0"
 )
 
 printf '%-14s %9s %9s %9s %9s %9s %8s %6s\n' \
@@ -43,12 +44,14 @@ for entry in "${CONFIGS[@]}"; do
     padded=$(echo "$flags" | grep -oP 'LOB_RING_PADDED=\K[01]')
     seqcst=$(echo "$flags" | grep -oP 'LOB_RING_SEQ_CST=\K[01]')
     huge=$(echo "$flags"   | grep -oP 'LOB_HUGEPAGES=\K(ON|OFF)')
+    hints=$(echo "$flags"  | grep -oP 'LOB_BRANCH_HINTS=\K[01]')
+    [ -z "$hints" ] && hints=1
 
     cmake -S . -B "$dir" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DLOB_HUGEPAGES="$huge" \
         -DLOB_BUILD_TESTS=OFF \
-        -DCMAKE_CXX_FLAGS="-DLOB_RING_PADDED=$padded -DLOB_RING_SEQ_CST=$seqcst" \
+        -DCMAKE_CXX_FLAGS="-DLOB_RING_PADDED=$padded -DLOB_RING_SEQ_CST=$seqcst -DLOB_BRANCH_HINTS=$hints" \
         > "$OUT/$name-cmake.log" 2>&1
     cmake --build "$dir" > "$OUT/$name-build.log" 2>&1 || {
         echo "$name: BUILD FAILED (see $OUT/$name-build.log)"; continue; }

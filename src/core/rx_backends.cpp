@@ -244,6 +244,20 @@ class IoUringBackend final : public Backend {
         } else {
           // Errored or empty: queue the slot for re-arming rather than arming
           // it inline, so a full submission queue cannot lose it.
+          //
+          // Counted, because a completion that carries no packet is a packet
+          // the engine will never see. If that is happening it shows up
+          // downstream as a sequence gap with no kernel drops -- a
+          // contradictory pair that is impossible to diagnose without knowing
+          // the completions failed here.
+          if (cqe->res < 0) {
+            ++cqe_errors_;
+            last_error_ = -cqe->res;
+          } else if (cqe->res == 0) {
+            ++empty_completions_;
+          } else {
+            ++overflow_discards_;  // res > 0 but the caller's batch was full
+          }
           to_rearm_.push_back(index);
         }
       }
@@ -268,6 +282,13 @@ class IoUringBackend final : public Backend {
     // that previously caused silent packet loss, so it stays visible.
     if (arm_failures_ > 0)
       base += " [" + std::to_string(arm_failures_) + " deferred re-arms]";
+    if (cqe_errors_ > 0)
+      base += " [" + std::to_string(cqe_errors_) + " completion errors, last " +
+              std::strerror(static_cast<int>(last_error_)) + "]";
+    if (empty_completions_ > 0)
+      base += " [" + std::to_string(empty_completions_) + " empty completions]";
+    if (overflow_discards_ > 0)
+      base += " [" + std::to_string(overflow_discards_) + " DISCARDED PACKETS]";
     return base;
   }
 
@@ -332,6 +353,10 @@ class IoUringBackend final : public Backend {
   std::vector<Slot> slots_;
   std::vector<std::size_t> to_rearm_;
   std::uint64_t arm_failures_ = 0;
+  std::uint64_t cqe_errors_ = 0;
+  std::uint64_t empty_completions_ = 0;
+  std::uint64_t overflow_discards_ = 0;
+  std::uint64_t last_error_ = 0;
 };
 
 #endif  // LOB_HAVE_IOURING

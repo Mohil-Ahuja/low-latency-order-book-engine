@@ -139,6 +139,43 @@ class SequenceTracker {
     return {Verdict::Kind::kGap, h.sequence - missing, missing};
   }
 
+  // --- reorder-aware interface -------------------------------------------
+  //
+  // observe() above decides for itself what to do about a gap, which is fine
+  // when there is nowhere to put an early packet. A caller with a reorder
+  // buffer needs to classify first and decide afterwards, because "ahead of
+  // expected" might mean loss or might mean the packets are simply arriving
+  // out of order -- and those need opposite responses.
+
+  // Classifies a packet without changing any state.
+  Verdict classify(const PacketHeader& h) const noexcept {
+    if (!started_) return {Verdict::Kind::kFirst};
+    if (h.sequence == expected_) return {Verdict::Kind::kInOrder};
+    if (h.sequence < expected_) return {Verdict::Kind::kDuplicate};
+    const std::uint64_t missing = h.sequence - expected_;
+    return {Verdict::Kind::kGap, expected_, missing};
+  }
+
+  // Accepts a packet as processed, advancing the expectation past it.
+  void accept(const PacketHeader& h) noexcept {
+    started_ = true;
+    expected_ = h.sequence + h.message_count;
+    ++packets_;
+  }
+
+  // Gives up on messages that never arrived. Separate from accept() because
+  // only the caller knows whether it has exhausted its patience.
+  void declare_loss(std::uint64_t missing) noexcept {
+    ++gaps_;
+    missing_messages_ += missing;
+    stale_ = true;
+  }
+
+  void skip_to(std::uint64_t sequence) noexcept {
+    expected_ = sequence;
+    started_ = true;
+  }
+
   // Called once a retransmit has filled a gap, to clear the incomplete-book
   // state. Without a recovery channel this is never called, and the book stays
   // marked stale for the rest of the session -- which is the honest state to

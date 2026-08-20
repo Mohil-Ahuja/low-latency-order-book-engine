@@ -23,19 +23,20 @@
 // advertising a guarantee nothing was checking -- precisely the kind of
 // confident untested statement it exists to avoid.
 //
-// The window is deliberately larger than any sane price excursion (4096 ticks,
-// which at a one-cent tick is a $40.96 band). At 24 bytes per level that is
-// 96 KB per side -- allocated on the first order for that symbol, not at
-// construction, because a real session defines thousands of symbols and
-// reserving for all of them costs gigabytes that mostly go to names which
-// never trade. The working set that matters is only the handful of levels near
-// the touch, which stay resident in L1 regardless of how wide the window is.
+// The window covers 1024 ticks either way -- see kWindowLevels for why that
+// number changed, and what real data did to the original guess. Storage is
+// allocated per symbol when the exchange declares it, not at construction,
+// because a session defines thousands of symbols and reserving for all of them
+// up front is measured in gigabytes. The working set that matters is only the
+// handful of levels near the touch, which stay in L1 regardless of how wide
+// the window is.
 //
 #include <bit>
 #include <cstdint>
 #include <map>
 #include <vector>
 
+#include "lob/branch.h"
 #include "lob/flat_hash_map.h"
 #include "lob/hugepage.h"
 #include "lob/itch.h"
@@ -74,18 +75,10 @@ class FastBook {
   static constexpr std::size_t kWindowLevels = 1024;
   static constexpr std::size_t kBitmapWords = kWindowLevels / 64;
 
-  // Nothing is allocated until the first order arrives.
-  //
-  // This matters as soon as the engine sees a real feed. A trading session
-  // carries stock locate values into the thousands, and eagerly reserving the
-  // level arrays and order pool for every one of them costs gigabytes -- most
-  // of it for symbols that never trade. Allocation is deferred to the first
-  // order on each symbol, so the resident set tracks the symbols actually
-  // active rather than the ones the exchange has defined.
-  //
-  // "Nothing allocated after startup" is therefore more precisely "nothing
-  // allocated after the first order on a symbol"; the growth is bounded, hits
-  // each symbol once, and never recurs in steady state.
+  // Constructing a book allocates nothing. Storage arrives via prepare() when
+  // the exchange declares the symbol, or on the first order if the feed
+  // carries no directory. Either way the resident set tracks symbols actually
+  // used rather than every name the exchange lists.
   explicit FastBook(Price tick = 100, std::size_t initial_orders = 0)
       : tick_(tick) {
     if (initial_orders > 0) reserve_orders(initial_orders);
@@ -133,7 +126,7 @@ class FastBook {
 
   void cancel_shares(OrderRef ref, Shares shares) {
     const std::uint32_t slot = order_index_.find(ref);
-    if (slot == OrderRefMap::kNotFound) return;
+    if (LOB_UNLIKELY(slot == OrderRefMap::kNotFound)) return;
     PoolOrder& o = orders_[slot];
 
     const Shares removed = shares < o.shares ? shares : o.shares;
@@ -152,7 +145,7 @@ class FastBook {
 
   void delete_order(OrderRef ref) {
     const std::uint32_t slot = order_index_.find(ref);
-    if (slot == OrderRefMap::kNotFound) return;
+    if (LOB_UNLIKELY(slot == OrderRefMap::kNotFound)) return;
     PoolOrder& o = orders_[slot];
 
     Level* lvl = level_for(o.side, o.price, /*create=*/false);
@@ -253,7 +246,7 @@ class FastBook {
   }
 
   std::uint32_t allocate() {
-    if (free_head_ == kNil) {
+    if (LOB_UNLIKELY(free_head_ == kNil)) {
       // Doubling, so growth is amortized and stops happening once a symbol has
       // reached its working depth. The first allocation on a symbol starts at
       // 256 rather than 1, since a symbol with any activity at all will have
@@ -294,7 +287,7 @@ class FastBook {
   // Establishes the window on the first order seen, centring it so the price
   // has room to move in both directions.
   Level* level_for(Side side, Price price, bool create) {
-    if (!windowed_) {
+    if (LOB_UNLIKELY(!windowed_)) {
       if (!create) return nullptr;
       const Price half = static_cast<Price>(kWindowLevels / 2) * tick_;
       base_ = price > half ? price - half : 0;
@@ -321,7 +314,8 @@ class FastBook {
       // prices are tick-aligned, but a book that is quietly wrong when they
       // are not is worse than one that is merely slower, so misaligned prices
       // take the exact fallback path instead.
-      if (offset < kWindowLevels && static_cast<Price>(offset) * tick_ == delta) {
+      if (LOB_LIKELY(offset < kWindowLevels &&
+                     static_cast<Price>(offset) * tick_ == delta)) {
         const auto idx = static_cast<std::size_t>(offset);
         if (create) bitmap[idx >> 6] |= (1ull << (idx & 63));
         return &levels[idx];
