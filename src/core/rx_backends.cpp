@@ -205,7 +205,7 @@ class IoUringBackend final : public Backend {
     for (std::size_t i = 0; i < kDepth; ++i) {
       slots_[i].buffer.resize(kBufferSize);
       slots_[i].control.resize(kControlSize);
-      arm(i);
+      if (!arm(i)) to_rearm_.push_back(i);
     }
     io_uring_submit(&ring_);
     return {};
@@ -216,11 +216,7 @@ class IoUringBackend final : public Backend {
     // RxPacket handed out last call points straight into that kernel-filled
     // buffer; re-arming any earlier would let the kernel overwrite data the
     // consumer is still reading.
-    if (!to_rearm_.empty()) {
-      for (const std::size_t i : to_rearm_) arm(i);
-      to_rearm_.clear();
-      io_uring_submit(&ring_);
-    }
+    drain_rearm_queue();
 
     __kernel_timespec ts{};
     ts.tv_sec = timeout_ms / 1000;
@@ -246,23 +242,33 @@ class IoUringBackend final : public Backend {
                                   timestamp_from(s.msg)};
           to_rearm_.push_back(index);
         } else {
-          // Errored, empty, or beyond what the caller asked for: put the slot
-          // straight back into flight.
-          arm(index);
+          // Errored or empty: queue the slot for re-arming rather than arming
+          // it inline, so a full submission queue cannot lose it.
+          to_rearm_.push_back(index);
         }
       }
       if (count >= max) break;
     }
     io_uring_cq_advance(&ring_, seen);
-    if (count == 0 && seen > 0) io_uring_submit(&ring_);
+    // Anything queued by an errored completion goes back out now; slots
+    // holding data the caller is about to read wait until the next call.
+    if (count == 0) drain_rearm_queue();
     return count;
   }
 
   std::uint32_t kernel_drops() const override { return sock_.kernel_drops(); }
 
   std::string status() const override {
-    if (!status_.empty()) return status_;
-    return sqpoll_ ? (sqpoll_active_ ? "SQPOLL active" : "SQPOLL requested") : "ok";
+    std::string base = status_.empty()
+                           ? (sqpoll_ ? (sqpoll_active_ ? "SQPOLL active" : "SQPOLL requested")
+                                      : "ok")
+                           : status_;
+    // A non-zero count here means the submission queue was full and receives
+    // were briefly not posted. Recoverable now, but it is the shape of the bug
+    // that previously caused silent packet loss, so it stays visible.
+    if (arm_failures_ > 0)
+      base += " [" + std::to_string(arm_failures_) + " deferred re-arms]";
+    return base;
   }
 
  private:
@@ -276,7 +282,21 @@ class IoUringBackend final : public Backend {
     msghdr msg{};
   };
 
-  void arm(std::size_t index) {
+  // Returns false when no submission slot was available. The caller MUST retry
+  // such a slot rather than forget it.
+  //
+  // The first version returned void and simply gave up here. Every failure
+  // permanently retired one of the 64 receive slots, so under load the backend
+  // quietly starved itself of posted receives -- which showed up as a sequence
+  // gap with zero kernel drops, a combination that makes no sense until you
+  // realize the receives were never posted in the first place.
+  [[nodiscard]] bool arm(std::size_t index) {
+    io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
+    if (sqe == nullptr) {
+      ++arm_failures_;
+      return false;
+    }
+
     Slot& s = slots_[index];
     s.iov.iov_base = s.buffer.data();
     s.iov.iov_len = s.buffer.size();
@@ -286,10 +306,21 @@ class IoUringBackend final : public Backend {
     s.msg.msg_control = s.control.data();
     s.msg.msg_controllen = s.control.size();
 
-    io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
-    if (sqe == nullptr) return;  // queue full; the slot is picked up next round
     io_uring_prep_recvmsg(sqe, sock_.fd(), &s.msg, 0);
     io_uring_sqe_set_data64(sqe, index);
+    return true;
+  }
+
+  // Re-posts every slot waiting to go back into flight, keeping any that could
+  // not be posted this round.
+  void drain_rearm_queue() {
+    if (to_rearm_.empty()) return;
+    std::size_t kept = 0;
+    for (const std::size_t index : to_rearm_) {
+      if (!arm(index)) to_rearm_[kept++] = index;
+    }
+    to_rearm_.resize(kept);
+    io_uring_submit(&ring_);
   }
 
   net::MulticastReceiver sock_;
@@ -300,6 +331,7 @@ class IoUringBackend final : public Backend {
   std::string status_;
   std::vector<Slot> slots_;
   std::vector<std::size_t> to_rearm_;
+  std::uint64_t arm_failures_ = 0;
 };
 
 #endif  // LOB_HAVE_IOURING
