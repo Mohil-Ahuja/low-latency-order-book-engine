@@ -1,7 +1,7 @@
 # Real market data, and what it did to the results
 
-Source: NASDAQ TotalView-ITCH 5.0, 30 December 2019, a 229 MB prefix of the
-published capture — **7,050,491 real messages**, 8,906 symbols.
+Source: NASDAQ TotalView-ITCH 5.0, 30 December 2019, a prefix of the published
+capture — **15,213,070 real messages**, 8,906 symbols.
 
 ## Correctness first
 
@@ -14,8 +14,8 @@ optimized book and the naive `std::map` reference and comparing state.
 identical message in the identical order, compared after every message:
 
 ```
-replaying 7050491 messages from data/sample.itch through both books
-no divergence across 7050491 messages (5723211 applied, 0 skipped)
+replaying 15213070 messages from data/sample.itch through both books
+no divergence across 15213070 messages (13838945 applied, 0 skipped)
 ```
 
 Separately, end to end over real multicast, both reconstructions matched

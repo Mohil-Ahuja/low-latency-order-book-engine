@@ -7,7 +7,7 @@ live limit order book, and reports its own latency as a distribution rather
 than an average.
 
 **3,000,000 messages/second sustained with zero loss.** Validated against
-**7,050,491 real NASDAQ ITCH messages** from an actual trading session.
+**15,213,070 real NASDAQ ITCH messages** from an actual trading session.
 
 Every number on this page was measured on the machine described in
 [Limitations](#limitations), with the methodology written down and the failed
@@ -78,7 +78,7 @@ On **synthetic** data — 64 symbols, 200,000 msg/s, three repetitions:
 **3.6× at p50.** Run-to-run spread on p99.9 is 1.4–1.8×, so that difference is
 comfortably outside the noise.
 
-Then the same engine ran against **7 million real NASDAQ messages**:
+Then the same engine ran against **15 million real NASDAQ messages**:
 
 | | synthetic p50 | **real p50** | synthetic p99.9 | **real p99.9** |
 |---|---|---|---|---|
@@ -263,8 +263,8 @@ Full write-up:
 
 ### Real market data
 
-Source: NASDAQ TotalView-ITCH 5.0, 30 December 2019 — a 229 MB prefix,
-**7,050,491 messages**, 8,906 symbols.
+Source: NASDAQ TotalView-ITCH 5.0, 30 December 2019 — a prefix of the
+published capture, **15,213,070 messages**, 8,906 symbols.
 
 Real captures have no ground truth: the exchange publishes the messages it
 sent, not the book it built. Correctness is therefore established
@@ -272,8 +272,8 @@ sent, not the book it built. Correctness is therefore established
 compared after every single message:
 
 ```
-replaying 7050491 messages from data/sample.itch through both books
-no divergence across 7050491 messages (5723211 applied, 0 skipped)
+replaying 15213070 messages from data/sample.itch through both books
+no divergence across 15213070 messages (13838945 applied, 0 skipped)
 ```
 
 End to end over real multicast, both reconstructions matched exactly across
@@ -709,10 +709,14 @@ Stated because they are real, not because they are minor.
   after packet allocation and is typically **slower** than an ordinary socket.
   It is unimplemented because it is a substantial piece of work, not because it
   is impossible.
-- **The real capture is a 229 MB prefix, not a whole session.** It covers the
-  open and early trading, which is the burstiest part, but not the close. A
-  full day is 3.5-16 GB compressed and the reader loads a bounded prefix so
-  that disk I/O never lands on the timed path.
+- **The real capture is a prefix, not a whole session.** It covers the open and
+  early trading, which is the burstiest part, but not the close. A full day is
+  3.5-16 GB compressed, and the reader maps a bounded prefix so disk I/O never
+  lands on the timed path.
+- **The guest has 3.9 GB of RAM**, half of a 7.9 GB host, so raising it would
+  starve Windows. That ceiling is what forced the capture to be memory-mapped
+  rather than read; an in-process differential over the whole file peaked at
+  1.4 GB resident before that change.
 - **Experiment 8 covers branch hints only.** The struct-of-arrays half of that
   row was not attempted: `Level` is 24 bytes and every field is touched
   together on an add, so splitting it would spread one cache line across four.
