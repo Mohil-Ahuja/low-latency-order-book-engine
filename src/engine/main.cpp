@@ -34,6 +34,7 @@
 #include "lob/order_book.h"
 #include "lob/net.h"
 #include "lob/ring_buffer.h"
+#include "lob/rx_backend.h"
 #include "lob/tsc.h"
 
 namespace {
@@ -47,6 +48,7 @@ struct Options {
   std::string iface = "127.0.0.1";
   std::string queue = "spsc";  // "spsc" or "mutex"
   std::string book = "fast";   // "fast" or "naive"
+  std::string rx = "recvmmsg";  // receive backend (experiment 5)
   unsigned symbols = 64;
   double idle_timeout_s = 2.0;  // stop once the feed has been quiet this long
   std::string dump_path;
@@ -62,12 +64,14 @@ struct Options {
                "  --iface ADDR      interface to join on (default 127.0.0.1)\n"
                "  --queue KIND      spsc | mutex   (experiment 2)\n"
                "  --book KIND       fast | naive   (experiment 1)\n"
+               "  --rx KIND         receive backend (experiment 5): %s\n"
                "  --symbols N       number of books to allocate (default 64)\n"
                "  --idle-timeout S  exit after this many quiet seconds (default 2)\n"
                "  --dump PATH       write reconstructed book state here on exit\n"
                "  --csv PATH        write the full latency histogram here\n"
                "  --no-realtime     do not request SCHED_FIFO\n",
-               argv0, lob::net::kDefaultGroup, lob::net::kDefaultPort);
+               argv0, lob::net::kDefaultGroup, lob::net::kDefaultPort,
+               lob::rx::available_backends().c_str());
   std::exit(2);
 }
 
@@ -87,6 +91,7 @@ Options parse(int argc, char** argv) {
     else if (a == "--iface") o.iface = need("--iface");
     else if (a == "--queue") o.queue = need("--queue");
     else if (a == "--book") o.book = need("--book");
+    else if (a == "--rx") o.rx = need("--rx");
     else if (a == "--symbols") o.symbols = static_cast<unsigned>(std::atoi(need("--symbols")));
     else if (a == "--idle-timeout") o.idle_timeout_s = std::atof(need("--idle-timeout"));
     else if (a == "--dump") o.dump_path = need("--dump");
@@ -178,6 +183,8 @@ struct Stats {
   std::uint64_t truncated = 0;
   std::uint64_t queue_full_drops = 0;
   std::uint64_t rx_packets = 0;
+  std::uint64_t batches = 0;
+  std::uint64_t largest_batch = 0;
 };
 
 // Processes one datagram: framing, sequence tracking, then every message in it.
@@ -270,12 +277,16 @@ struct Consumer<lob::MutexQueue> {
 
 template <typename QueueT, typename BookT>
 int run(const Options& opt, QueueT& queue) {
-  lob::net::MulticastReceiver receiver;
-  if (auto err = receiver.open(opt.group, opt.port, opt.iface)) {
+  auto backend = lob::rx::make_backend(opt.rx);
+  if (!backend) {
+    std::fprintf(stderr, "engine: unknown receive backend '%s'. Available: %s\n",
+                 opt.rx.c_str(), lob::rx::available_backends().c_str());
+    return 2;
+  }
+  if (auto err = backend->open(opt.group, opt.port, opt.iface)) {
     std::fprintf(stderr, "engine: %s\n", err.what.c_str());
     return 1;
   }
-  receiver.set_recv_timeout(100);
 
   std::vector<BookT> books(opt.symbols);
   BookHandler<BookT> handler;
@@ -297,17 +308,22 @@ int run(const Options& opt, QueueT& queue) {
   std::printf("engine: rx   thread pinned=%s core=%d realtime=%s\n",
               rx_status.pinned ? "yes" : "no", rx_status.core,
               rx_status.realtime ? "yes" : "no");
-  std::printf("engine: listening on %s:%u, queue=%s\n", opt.group.c_str(), opt.port,
-              opt.queue.c_str());
+  std::printf("engine: listening on %s:%u, queue=%s, book=%s, rx=%s (%s)\n",
+              opt.group.c_str(), opt.port, opt.queue.c_str(), opt.book.c_str(),
+              backend->name(), backend->status().c_str());
 
-  std::vector<std::uint8_t> buf(2048);
+  constexpr int kBatch = 32;
+  lob::rx::RxPacket batch[kBatch];
   const auto idle_limit_ns = static_cast<std::uint64_t>(opt.idle_timeout_s * 1e9);
   std::uint64_t last_packet_ns = lob::tsc::monotonic_ns();
   bool saw_any = false;
 
   while (!g_stop.load(std::memory_order_relaxed)) {
-    std::uint64_t kernel_ns = 0;
-    const ssize_t n = receiver.recv_one(buf.data(), buf.size(), kernel_ns);
+    const int n = backend->receive(batch, kBatch, 100);
+    // One timestamp for the whole batch. Stamping each packet individually
+    // would charge later packets in a burst for the time spent copying earlier
+    // ones, which flatters the measurement: those packets really did arrive
+    // together and really are all waiting.
     const std::uint64_t rx_tsc = lob::tsc::now();
 
     if (n <= 0) {
@@ -319,13 +335,17 @@ int run(const Options& opt, QueueT& queue) {
 
     saw_any = true;
     last_packet_ns = lob::tsc::monotonic_ns();
-    ++stats.rx_packets;
+    stats.rx_packets += static_cast<std::uint64_t>(n);
+    stats.batches += 1;
+    stats.largest_batch = std::max(stats.largest_batch, static_cast<std::uint64_t>(n));
 
-    if (!queue.try_push(buf.data(), static_cast<std::uint32_t>(n), rx_tsc, kernel_ns, 0)) {
-      // The consumer is behind. Dropping here is a deliberate policy: blocking
-      // would stall the reader and turn our own slowness into kernel drops,
-      // which is both worse and harder to attribute.
-      ++stats.queue_full_drops;
+    for (int i = 0; i < n; ++i) {
+      if (!queue.try_push(batch[i].data, batch[i].len, rx_tsc, batch[i].kernel_ns, 0)) {
+        // The consumer is behind. Dropping here is a deliberate policy:
+        // blocking would stall the reader and turn our own slowness into
+        // kernel drops, which is both worse and harder to attribute.
+        ++stats.queue_full_drops;
+      }
     }
   }
 
@@ -335,11 +355,20 @@ int run(const Options& opt, QueueT& queue) {
 
   // ---- reporting --------------------------------------------------------
   const auto clock = lob::tsc::Clock::calibrate(100);
-  const std::uint32_t kdrops = receiver.kernel_drops();
+  const std::uint32_t kdrops = backend->kernel_drops();
 
   std::printf("\nengine summary (queue=%s, book=%s)\n",
               opt.queue.c_str(), opt.book.c_str());
   std::printf("  datagrams received : %" PRIu64 "\n", stats.rx_packets);
+  // Datagrams per receive call. This is the whole mechanism behind the
+  // batching backends: a mean near 1.0 means the batch never filled and the
+  // backend is doing the same work as plain recv with extra bookkeeping.
+  std::printf("  receive calls      : %" PRIu64 " (mean batch %.2f, largest %" PRIu64 ")\n",
+              stats.batches,
+              stats.batches ? static_cast<double>(stats.rx_packets) /
+                                  static_cast<double>(stats.batches)
+                            : 0.0,
+              stats.largest_batch);
   std::printf("  datagrams processed: %" PRIu64 "\n", stats.packets);
   std::printf("  messages applied   : %" PRIu64 "\n", handler.applied);
   std::printf("  trades (not booked): %" PRIu64 "\n", handler.trades);
