@@ -6,12 +6,13 @@ It reads a NASDAQ ITCH 5.0 feed off a real UDP multicast socket, rebuilds the
 live limit order book, and reports its own latency as a distribution rather
 than an average.
 
-**3,000,000 messages/second sustained with zero loss. 185 ns per message to
-update the book — down from 662 ns.**
+**3,000,000 messages/second sustained with zero loss.** Validated against
+**7,050,491 real NASDAQ ITCH messages** from an actual trading session.
 
 Every number on this page was measured on the machine described in
 [Limitations](#limitations), with the methodology written down and the failed
-experiments kept in.
+experiments kept in — including the one where **real data showed the synthetic
+benchmark was overstating the headline result by 2.5×**.
 
 ---
 
@@ -65,18 +66,38 @@ fed by a function call pretending to be a network.
 
 ## Results
 
-### The headline
+### The headline, and the correction real data forced
+
+On **synthetic** data — 64 symbols, 200,000 msg/s, three repetitions:
 
 | | p50 | p99 | p99.9 | per message |
 |---|---|---|---|---|
 | **Optimized book** (direct-mapped array) | **7.4 µs** | 28.5 µs | 57.9 µs | **185 ns** |
 | Naive book (`std::map`) | 26.5 µs | 77.3 µs | 197.5 µs | 662 ns |
 
-Measured per 40-message datagram, 200,000 msg/s, 64 symbols, three repetitions.
-**3.6× at p50, 3.4× at p99.9.**
+**3.6× at p50.** Run-to-run spread on p99.9 is 1.4–1.8×, so that difference is
+comfortably outside the noise.
 
-Run-to-run spread on p99.9 is 1.4–1.8×, so that difference is comfortably real.
-Anything smaller than 1.8× would not have been.
+Then the same engine ran against **7 million real NASDAQ messages**:
+
+| | synthetic p50 | **real p50** | synthetic p99.9 | **real p99.9** |
+|---|---|---|---|---|
+| optimized book | 7.4 µs | **4.74 µs** | 57.9 µs | **41.5 µs** |
+| naive book | 26.5 µs | **6.74 µs** | 197.5 µs | **47.5 µs** |
+| **speedup** | **3.6×** | **1.42×** | 3.4× | **1.14×** |
+
+**The synthetic benchmark was overstating the result by 2.5×.**
+
+The optimized book is genuinely faster. It is not 3.6× faster on anything
+resembling a real market. The cause is book *shape*: the synthetic feed ran 64
+symbols to ~168 price levels each, while the real session had 8,906 symbols
+averaging **2.7 levels each**. A red-black tree holding three nodes is not
+slow, so most of the `std::map` penalty being measured was tree depth that real
+books simply do not have.
+
+Neither number is wrong. The synthetic one answers "how much faster on a deep
+book"; the real one answers "how much faster on NASDAQ". Only the second is the
+question anyone asked, and it took real data to notice the difference.
 
 ### The distribution
 
@@ -222,6 +243,42 @@ as "1.8× better at p99.9" would be true of the numbers and completely
 misleading about the cause.
 
 ---
+
+### Real market data
+
+Source: NASDAQ TotalView-ITCH 5.0, 30 December 2019 — a 229 MB prefix,
+**7,050,491 messages**, 8,906 symbols.
+
+Real captures have no ground truth: the exchange publishes the messages it
+sent, not the book it built. Correctness is therefore established
+**differentially** — the capture is replayed through both books and their state
+compared after every single message:
+
+```
+replaying 7050491 messages from data/sample.itch through both books
+no divergence across 7050491 messages (5723211 applied, 0 skipped)
+```
+
+End to end over real multicast, both reconstructions matched exactly across
+**23,782 price levels**, zero drops and zero gaps in both runs.
+
+**The real message mix versus what the simulator had been guessing:**
+
+| message | real | synthetic |
+|---|---|---|
+| Add Order (`A`+`F`) | 38.4% | 50% |
+| Order Delete (`D`) | 37.4% | 28% |
+| Order Cancel (`X`) | 12.2% | 12% |
+| Order Replace (`U`) | 5.0% | 2% |
+| Order Executed (`E`+`C`) | **0.3%** | **7%** |
+
+Cancels were guessed almost exactly. **Executions were overstated more than
+twentyfold** — real markets overwhelmingly post and cancel liquidity that never
+trades. A further 232,883 messages were of types the book doesn't decode
+(trading actions, LULD bands, imbalances); they're counted and skipped.
+
+Full write-up, including three bugs only real data exposed:
+[`docs/results/05-real-data.md`](docs/results/05-real-data.md).
 
 ### Experiments 6, 7 and 9 — three null results
 
@@ -415,6 +472,33 @@ returned silently — permanently retiring that slot. Each failure shrank the
 pool of posted receives until the backend had starved itself, and the packets
 it never asked for appeared downstream as gaps.
 
+### Real data found three bugs synthetic data could not
+
+**The engine discarded queued packets at shutdown.** The consumer stopped the
+instant the receive thread went idle, abandoning whatever was still in the
+ring — one replay finished with 2,470 of 170,780 datagrams unprocessed.
+Invisible synthetically, because the consumer always kept up and the queue was
+empty when the feed stopped.
+
+**The price window was sized for an excursion no equity makes.** 4,096 ticks,
+196 KB per book — harmless at 64 symbols. On a session declaring 8,906 it meant
+**1.5 GB of zeroing before the open**, stalling the book thread long enough to
+overflow the ring and drop 4,339 datagrams. Now 1,024 ticks and 48 KB.
+
+**Latency measurement had no warmup.** A real session opens with a Stock
+Directory message for every listed symbol, and the engine allocates each book's
+storage as it sees them. Correct timing — before trading — but it landed inside
+the measured path: book-apply p99.9 read **7.3 ms** and max **36 ms**, in a run
+that was simultaneously 1.7× faster than naive at the median. Warmup was in the
+plan from the beginning and had simply never been implemented.
+
+**And a comparison that reported a bug that wasn't there.** `run_replay.sh`
+first diffed the two reconstructions immediately and reported a mismatch that
+looked exactly like a book bug. The real cause was one run losing 90,715
+messages to ring overflow — which the engine had reported plainly in its own
+output. Two runs that received different data cannot be compared; run health is
+now checked *before* the books are diffed, not after.
+
 ### I claimed a limitation I had never tested
 
 The Limitations section used to say AF_XDP was "impractical" on this machine.
@@ -598,9 +682,10 @@ Stated because they are real, not because they are minor.
   after packet allocation and is typically **slower** than an ordinary socket.
   It is unimplemented because it is a substantial piece of work, not because it
   is impossible.
-- **All data is synthetic.** Real ITCH replay is not implemented. Real market
-  bursts at the open and close are exactly where tail latency lives, so these
-  numbers likely *understate* a real p99.9.
+- **The real capture is a 229 MB prefix, not a whole session.** It covers the
+  open and early trading, which is the burstiest part, but not the close. A
+  full day is 3.5-16 GB compressed and the reader loads a bounded prefix so
+  that disk I/O never lands on the timed path.
 - **The receive-backend experiment is inconclusive**, for the reasons given
   above, and is reported as inconclusive rather than mined for a favourable
   number.
