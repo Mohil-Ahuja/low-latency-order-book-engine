@@ -18,6 +18,8 @@
 #include <memory>
 #include <new>
 
+#include "lob/hugepage.h"
+
 #ifndef LOB_RING_PADDED
 #define LOB_RING_PADDED 1
 #endif
@@ -62,7 +64,11 @@ class SpscRing {
  public:
   static constexpr std::size_t kMask = Capacity - 1;
 
-  SpscRing() : slots_(std::make_unique<PacketSlot[]>(Capacity)) {}
+  SpscRing() : slots_(std::make_unique<PacketSlot[]>(Capacity)) {
+    // Ask for huge pages. At 2 KB per slot this array is megabytes, and every
+    // slot touch is a TLB lookup; experiment 9 measures whether that matters.
+    advise_huge(slots_.get(), Capacity * sizeof(PacketSlot));
+  }
 
   // --- producer side (RX thread only) -------------------------------------
 

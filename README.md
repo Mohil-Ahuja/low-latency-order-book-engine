@@ -223,6 +223,50 @@ misleading about the cause.
 
 ---
 
+### Experiments 6, 7 and 9 — three null results
+
+Cache-line padding, memory ordering, and huge pages. Separate builds, one
+option flipped each, **seven repetitions**:
+
+| config | p50 median | p50 range | p99.9 median | huge pages |
+|---|---|---|---|---|
+| baseline (padded, acq/rel, THP on) | 7,512 ns | 6,701 – 9,875 | 47,016 ns | 2,048 kB |
+| unpadded — *false sharing* | 7,308 ns | 7,079 – 9,143 | 48,522 ns | 0 |
+| `seq_cst` memory ordering | 8,871 ns | 7,000 – 9,324 | 44,901 ns | 0 |
+| no huge pages | 8,789 ns | 6,880 – 9,101 | 46,218 ns | 0 |
+
+**Every range overlaps almost completely.** The medians differ by up to 18%,
+but each range is ~40% wide. None of these three changes produces an effect
+this machine can resolve.
+
+The first attempt used three repetitions and printed only the median. It gave
+clean-looking answers: padding worth 21%, huge pages worth 20%. Then the
+identical `baseline` build measured 9,477 ns in one invocation and 7,308 ns in
+the next — a 30% swing with nothing changed. **The claimed effects were smaller
+than the noise between runs of the same binary.** Printing min and max is what
+made that visible.
+
+Each null has a reason worth more than the number:
+
+- **False sharing (6)** — the ring is essentially *uncontended*. Mean batch is
+  1.00 and the consumer keeps up, so the two threads almost never touch the
+  indices simultaneously. False sharing is a cost of *concurrent* access; the
+  experiment doesn't create the condition it tests for. Same defect as the
+  receive-backend comparison.
+- **Memory ordering (7)** — predicted null *before* running, and correctly. On
+  x86, acquire/release loads and stores compile to plain `mov`; `seq_cst` adds
+  a fence only on stores. The result is a property of **the architecture, not
+  the code** — the same source on ARM would emit real barriers and the
+  difference would be real. "Memory ordering doesn't matter" would be the wrong
+  lesson to draw.
+- **Huge pages (9)** — `MADV_HUGEPAGE` is *advisory*. The same configuration
+  with huge pages enabled reported anywhere between **0 and 2,048 kB** actually
+  backed across runs. Before the engine printed `anon huge pages` from
+  `/proc/self/smaps_rollup`, this experiment reported a confident 20%
+  improvement **from a feature that had not been applied**.
+
+Full write-up: [`docs/results/04-null-results.md`](docs/results/04-null-results.md).
+
 ## How it works
 
 ```
@@ -370,6 +414,24 @@ The backend keeps 64 receive buffers in flight and re-arms each on completion.
 returned silently — permanently retiring that slot. Each failure shrank the
 pool of posted receives until the backend had starved itself, and the packets
 it never asked for appeared downstream as gaps.
+
+### I claimed a limitation I had never tested
+
+The Limitations section used to say AF_XDP was "impractical" on this machine.
+I never ran a check — I reasoned from the virtual NIC to a conclusion and wrote
+it down as a finding. Probing it properly showed `socket(AF_XDP)` succeeds,
+`xdpgeneric` attaches on `lo`, and bpffs is mounted.
+
+The corrected statement is narrower and less flattering: AF_XDP is
+unimplemented because it is a lot of work, not because it cannot run here.
+
+Two build options had the same shape. `LOB_HUGEPAGES` and `LOB_ASSERT_NOALLOC`
+were advertised in CMake from the first commit and wired to **nothing** —
+`order_book.h` documented a zero-allocation guarantee that no code enforced.
+Both are now implemented: huge pages are advised on the ring and level arrays
+with the result verified from `/proc/self/smaps_rollup`, and the debug build
+replaces global `operator new` to abort on any allocation once the engine
+reaches steady state.
 
 ### A Linux trap worth knowing
 
@@ -527,17 +589,23 @@ Stated because they are real, not because they are minor.
   WSL2 — no `isolcpus`, no kernel-bypass hardware, no tuned network stack. Tail
   latencies contain OS scheduling events that pinning reduces and nothing here
   eliminates.
-- **AF_XDP is not implemented.** `libxdp` is installed, but the WSL2 virtual NIC
-  (`hv_netvsc`) makes a genuine zero-copy path impractical, and a fake one would
-  be worse than none.
+- **AF_XDP is not implemented.** An earlier version of this README claimed it
+  was *impractical* under WSL2. That was an assumption stated as a finding, and
+  testing it (`scripts/probe_afxdp.sh`) showed it was wrong: `socket(AF_XDP)`
+  succeeds, `xdpgeneric` attaches on `lo`, and bpffs is mounted. What remains
+  true is narrower — the `hv_netvsc` virtual NIC will not support *zero-copy*
+  mode, so any implementation here would run in generic (SKB) mode, which sits
+  after packet allocation and is typically **slower** than an ordinary socket.
+  It is unimplemented because it is a substantial piece of work, not because it
+  is impossible.
 - **All data is synthetic.** Real ITCH replay is not implemented. Real market
   bursts at the open and close are exactly where tail latency lives, so these
   numbers likely *understate* a real p99.9.
 - **The receive-backend experiment is inconclusive**, for the reasons given
   above, and is reported as inconclusive rather than mined for a favourable
   number.
-- **Huge pages are not yet benchmarked**, and the memory-ordering and
-  branch-hint experiments have not been run.
+- **The branch-hint / struct-layout experiment (8) is not implemented.** No
+  switch exists for it, so it has never been run.
 
 ---
 

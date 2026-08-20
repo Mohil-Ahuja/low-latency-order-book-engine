@@ -7,6 +7,7 @@ add_library(lob_core STATIC
   core/histogram.cpp
   core/net.cpp
   core/rx_backends.cpp
+  core/alloc_guard.cpp
 )
 target_link_libraries(lob_core PUBLIC lob)
 

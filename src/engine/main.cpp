@@ -27,6 +27,7 @@
 #include "lob/affinity.h"
 #include "lob/book_dump.h"
 #include "lob/histogram.h"
+#include "lob/hugepage.h"
 #include "lob/itch.h"
 #include "lob/moldudp64.h"
 #include "lob/mutex_queue.h"
@@ -376,6 +377,11 @@ int run(const Options& opt, QueueT& queue) {
   std::printf("  truncated packets  : %" PRIu64 "\n", stats.truncated);
   std::printf("  queue-full drops   : %" PRIu64 "\n", stats.queue_full_drops);
   std::printf("  kernel drops       : %u\n", kdrops);
+  // Whether the huge-page advice actually took effect. Experiment 9 is
+  // unsupportable without this: "huge pages did not help" and "huge pages were
+  // never applied" are different findings that look identical in the latency
+  // numbers alone.
+  std::printf("  anon huge pages    : %zu kB\n", lob::anon_hugepage_kb());
   std::printf("  sequence gaps      : %" PRIu64 " (%" PRIu64 " messages missing)\n",
               tracker.gaps(), tracker.missing_messages());
   std::printf("  duplicates         : %" PRIu64 "\n", tracker.duplicates());

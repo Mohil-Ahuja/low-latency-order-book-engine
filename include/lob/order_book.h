@@ -16,6 +16,13 @@
 //      level. Nothing is allocated after startup, and cancelling an order does
 //      not return memory to the allocator.
 //
+// That third claim is checked rather than asserted: building with
+// LOB_ASSERT_NOALLOC=ON replaces global operator new and aborts on any
+// allocation once the engine reaches steady state. The build option existed
+// for some time before anything implemented it, which meant the project was
+// advertising a guarantee nothing was checking -- precisely the kind of
+// confident untested statement it exists to avoid.
+//
 // The window is deliberately larger than any sane price excursion (4096 ticks,
 // which at a one-cent tick is a $40.96 band). At 24 bytes per level that is
 // 96 KB per side, or about 12 MB across 64 symbols. The levels are zeroed on
@@ -30,6 +37,7 @@
 #include <vector>
 
 #include "lob/flat_hash_map.h"
+#include "lob/hugepage.h"
 #include "lob/itch.h"
 
 namespace lob {
@@ -60,6 +68,12 @@ class FastBook {
     ask_levels_.resize(kWindowLevels);
     bid_bitmap_.assign(kBitmapWords, 0);
     ask_bitmap_.assign(kBitmapWords, 0);
+
+    // 96 KB per side per symbol; across 64 symbols the level arrays are the
+    // largest thing the book thread walks.
+    advise_huge(bid_levels_.data(), bid_levels_.size() * sizeof(Level));
+    advise_huge(ask_levels_.data(), ask_levels_.size() * sizeof(Level));
+    advise_huge(orders_.data(), orders_.size() * sizeof(PoolOrder));
 
     // Freelist through the pool, threaded via the `next` field.
     for (std::size_t i = 0; i + 1 < orders_.size(); ++i)
