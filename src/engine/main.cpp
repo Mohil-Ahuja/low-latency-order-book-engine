@@ -350,6 +350,18 @@ int run(const Options& opt, QueueT& queue) {
   std::printf("  sequence gaps      : %" PRIu64 " (%" PRIu64 " messages missing)\n",
               tracker.gaps(), tracker.missing_messages());
   std::printf("  duplicates         : %" PRIu64 "\n", tracker.duplicates());
+  std::printf("  book state         : %s\n",
+              tracker.stale() ? "STALE (messages lost, never recovered)" : "complete");
+
+  if (tracker.stale()) {
+    std::printf(
+        "\n  NOTE: %" PRIu64 " messages were lost and never recovered, so the\n"
+        "  reconstruction below is legitimately NOT expected to match the\n"
+        "  simulator's ground truth. That divergence is the loss itself, not a\n"
+        "  reconstruction bug -- and a handler that could not tell the two\n"
+        "  apart would be reporting a confidently wrong book.\n",
+        tracker.missing_messages());
+  }
 
   if (kdrops > 0) {
     std::printf(

@@ -117,20 +117,40 @@ class SequenceTracker {
       ++duplicates_;
       return {Verdict::Kind::kDuplicate};
     }
-    // Ahead of expectation: datagrams between expected_ and h.sequence are
-    // missing. We do not advance past them here -- the recovery path decides
-    // whether to wait for a retransmit or accept the loss and resynchronize.
+    // Ahead of expectation: the messages between expected_ and h.sequence
+    // never arrived.
+    //
+    // Having recorded the loss we resynchronize to this packet immediately.
+    // The first version did not, on the theory that a recovery path would
+    // decide when to move on -- but with no retransmit channel implemented,
+    // the tracker stayed permanently behind and reported every subsequent
+    // packet as a fresh gap. Forty-three dropped datagrams became 24,022
+    // reported gaps and eleven billion missing messages.
+    //
+    // Accepting the loss and moving on is also what a real handler does when
+    // retransmission is unavailable or too slow to be useful: the book is now
+    // known to be incomplete, and that is what `stale` records. Continuing to
+    // count the same gap forever tells the operator nothing.
     const std::uint64_t missing = h.sequence - expected_;
     ++gaps_;
     missing_messages_ += missing;
-    return {Verdict::Kind::kGap, expected_, missing};
+    stale_ = true;
+    expected_ = h.sequence + h.message_count;
+    return {Verdict::Kind::kGap, h.sequence - missing, missing};
   }
 
-  // Called once recovery has given up or completed, to resume from a known
-  // point rather than staying permanently behind.
-  void resynchronize(std::uint64_t next_expected) noexcept {
-    expected_ = next_expected;
-  }
+  // Called once a retransmit has filled a gap, to clear the incomplete-book
+  // state. Without a recovery channel this is never called, and the book stays
+  // marked stale for the rest of the session -- which is the honest state to
+  // be in after losing messages with no way to recover them.
+  void mark_recovered() noexcept { stale_ = false; }
+
+  // True once any gap has gone unrecovered. A book in this state may be
+  // missing orders it will never learn about, and every quote derived from it
+  // is suspect. Reporting this is the difference between a feed handler and a
+  // program that parses packets: the failure mode of a silently-wrong book is
+  // far worse than one that admits it does not know.
+  bool stale() const noexcept { return stale_; }
 
   std::uint64_t expected() const noexcept { return expected_; }
   std::uint64_t packets() const noexcept { return packets_; }
@@ -145,6 +165,7 @@ class SequenceTracker {
   std::uint64_t duplicates_ = 0;
   std::uint64_t missing_messages_ = 0;
   bool started_ = false;
+  bool stale_ = false;
 };
 
 }  // namespace lob::mold
