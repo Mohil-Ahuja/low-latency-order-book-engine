@@ -1,0 +1,22 @@
+# Build outputs
+build/
+build-*/
+out/
+cmake-build-*/
+
+# Real market data samples: large, fetched by scripts/fetch_itch_sample.sh
+data/*
+!data/.gitkeep
+!data/README.md
+
+# Benchmark run outputs (curated results are committed under docs/results/)
+bench/out/
+*.hdr
+perf.data*
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+compile_commands.json
