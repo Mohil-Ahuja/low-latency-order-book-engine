@@ -126,12 +126,12 @@ int main(int argc, char** argv) {
 
   lob::feedsim::ItchFileReader reader;
   std::string error;
-  if (!reader.load(path, limit, error)) {
+  if (!reader.map(path, limit, error)) {
     std::fprintf(stderr, "replay_diff: %s\n", error.c_str());
     return 1;
   }
-  std::printf("replaying %zu messages from %s through both books\n",
-              reader.messages().size(), path);
+  std::printf("replaying %llu messages from %s through both books\n",
+              static_cast<unsigned long long>(reader.messages()), path);
 
   std::vector<NaiveBook> naive(symbols);
   std::vector<FastBook> fast(symbols);
@@ -140,10 +140,11 @@ int main(int argc, char** argv) {
   h.fast = &fast;
 
   std::uint64_t index = 0;
-  for (const auto& m : reader.messages()) {
-    const std::uint8_t* p = reader.at(m);
+  bool diverged = false;
+  reader.for_each([&](const std::uint8_t* p, std::uint16_t len) {
+    if (diverged) return;
     const char type = static_cast<char>(p[0]);
-    lob::itch::decode(p, m.length, h);
+    lob::itch::decode(p, len, h);
 
     // Comparing every symbol after every message would be O(n * symbols) and
     // never finish. Only the symbol just touched can have changed.
@@ -156,13 +157,15 @@ int main(int argc, char** argv) {
 
         // The message itself, so the exact field values are visible.
         std::printf("\nraw: ");
-        for (std::uint16_t i = 0; i < m.length; ++i) std::printf("%02x ", p[i]);
+        for (std::uint16_t i = 0; i < len; ++i) std::printf("%02x ", p[i]);
         std::printf("\n");
-        return 1;
+        diverged = true;
+        return;
       }
     }
     ++index;
-  }
+  });
+  if (diverged) return 1;
 
   std::printf("\nno divergence across %" PRIu64 " messages (%" PRIu64 " applied, "
               "%" PRIu64 " skipped for out-of-range stock_locate)\n",

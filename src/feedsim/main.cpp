@@ -255,14 +255,14 @@ int main(int argc, char** argv) {
 
     lob::feedsim::ItchFileReader reader;
     std::string error;
-    if (!reader.load(opt.replay_path, opt.replay_limit, error)) {
+    if (!reader.map(opt.replay_path, opt.replay_limit, error)) {
       std::fprintf(stderr, "feedsim: %s\n", error.c_str());
       return 1;
     }
 
-    const auto& msgs = reader.messages();
-    std::printf("feedsim: replaying %zu messages from %s%s\n", msgs.size(),
-                opt.replay_path.c_str(),
+    const std::uint64_t total = reader.messages();
+    std::printf("feedsim: replaying %llu messages from %s%s\n",
+                static_cast<unsigned long long>(total), opt.replay_path.c_str(),
                 reader.truncated() ? " (prefix of a larger capture)" : "");
     if (reader.unparseable_tail_bytes() > 0) {
       // Expected when the file is a truncated prefix: the last message is cut
@@ -278,35 +278,47 @@ int main(int argc, char** argv) {
       const auto c = reader.type_counts()[static_cast<unsigned char>(t)];
       if (c > 0)
         std::printf("%c=%.1f%% ", t,
-                    100.0 * static_cast<double>(c) / static_cast<double>(msgs.size()));
+                    100.0 * static_cast<double>(c) / static_cast<double>(total));
     }
     std::printf("\n");
 
-    flat.reserve(reader.messages().size() * 48 + (1u << 16));
-    packets.reserve(msgs.size() / opt.msgs_per_packet + 2);
+    flat.reserve(static_cast<std::size_t>(total) * 48 + (1u << 16));
+    packets.reserve(static_cast<std::size_t>(total) / opt.msgs_per_packet + 2);
 
+    // Packed in a single streaming pass. The builder is kept across callbacks
+    // and flushed whenever it fills, so no index of message offsets is needed
+    // -- that index was 180 MB for a gigabyte of capture, storing what the
+    // length prefix already says.
     std::uint64_t sequence = 1;
-    std::size_t i = 0;
-    while (i < msgs.size()) {
-      lob::mold::PacketBuilder builder("NASDAQITCH", sequence);
-      const std::uint64_t first_message = i;
+    std::uint64_t index = 0;
+    lob::mold::PacketBuilder builder("NASDAQITCH", sequence);
+    std::uint64_t first_message = 0;
 
-      while (builder.count() < opt.msgs_per_packet && i < msgs.size()) {
-        std::uint8_t* slot = builder.reserve(msgs[i].length);
-        if (slot == nullptr) break;  // packet full: close it and start another
-        std::memcpy(slot, reader.at(msgs[i]), msgs[i].length);
-        ++i;
-      }
-      if (builder.empty()) break;
-
+    auto flush = [&]() {
+      if (builder.empty()) return;
       std::size_t len = 0;
       const std::uint8_t* data = builder.finish(len);
       const auto offset = static_cast<std::uint32_t>(flat.size());
       flat.insert(flat.end(), data, data + len);
-      packets.push_back(Packet{offset, static_cast<std::uint32_t>(len), first_message,
-                               builder.count()});
+      packets.push_back(Packet{offset, static_cast<std::uint32_t>(len),
+                               first_message, builder.count()});
       sequence += builder.count();
-    }
+      builder = lob::mold::PacketBuilder("NASDAQITCH", sequence);
+      first_message = index;
+    };
+
+    reader.for_each([&](const std::uint8_t* msg, std::uint16_t len) {
+      if (builder.count() >= opt.msgs_per_packet) flush();
+      std::uint8_t* dst = builder.reserve(len);
+      if (dst == nullptr) {
+        flush();
+        dst = builder.reserve(len);
+        if (dst == nullptr) return;  // larger than a datagram: impossible here
+      }
+      std::memcpy(dst, msg, len);
+      ++index;
+    });
+    flush();
   }
 
   const double gen_seconds =

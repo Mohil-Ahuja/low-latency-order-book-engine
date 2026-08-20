@@ -34,8 +34,8 @@ using lob::feedsim::ItchFileReader;
 class TempFile {
  public:
   explicit TempFile(const std::vector<std::uint8_t>& bytes) {
-    // mkstemp rather than tmpnam: tmpnam returns a name that another process
-    // can claim before this one opens it, and the linker warns about it, which
+    // mkstemp rather than tmpnam: tmpnam returns a name another process can
+    // claim before this one opens it, and the linker warns about it, which
     // check_all.sh treats as a build failure.
     char tmpl[] = "/tmp/lob_replay_XXXXXX";
     const int fd = ::mkstemp(tmpl);
@@ -91,6 +91,15 @@ std::vector<std::uint8_t> build_capture(int adds, int deletes, int executes) {
   return out;
 }
 
+// Collects what for_each hands back, so the test can assert on framing.
+struct Collected {
+  std::vector<std::string> bodies;
+
+  void operator()(const std::uint8_t* p, std::uint16_t len) {
+    bodies.emplace_back(reinterpret_cast<const char*>(p), len);
+  }
+};
+
 }  // namespace
 
 TEST(ItchReplay, FramesEveryMessage) {
@@ -99,9 +108,9 @@ TEST(ItchReplay, FramesEveryMessage) {
 
   ItchFileReader reader;
   std::string error;
-  ASSERT_TRUE(reader.load(file.path(), 1 << 30, error)) << error;
+  ASSERT_TRUE(reader.map(file.path(), 1 << 30, error)) << error;
 
-  EXPECT_EQ(reader.messages().size(), 1000u);
+  EXPECT_EQ(reader.messages(), 1000u);
   EXPECT_EQ(reader.unparseable_tail_bytes(), 0u)
       << "a complete file must leave no trailing bytes";
   EXPECT_FALSE(reader.truncated());
@@ -109,6 +118,10 @@ TEST(ItchReplay, FramesEveryMessage) {
   EXPECT_EQ(reader.type_counts()[static_cast<unsigned char>('A')], 500u);
   EXPECT_EQ(reader.type_counts()[static_cast<unsigned char>('D')], 300u);
   EXPECT_EQ(reader.type_counts()[static_cast<unsigned char>('E')], 200u);
+
+  Collected c;
+  reader.for_each(std::ref(c));
+  EXPECT_EQ(c.bodies.size(), 1000u) << "iteration must visit every framed message";
 }
 
 TEST(ItchReplay, MessageBodiesSurviveFraming) {
@@ -120,33 +133,34 @@ TEST(ItchReplay, MessageBodiesSurviveFraming) {
 
   ItchFileReader reader;
   std::string error;
-  ASSERT_TRUE(reader.load(file.path(), 1 << 30, error)) << error;
-  ASSERT_EQ(reader.messages().size(), 10u);
+  ASSERT_TRUE(reader.map(file.path(), 1 << 30, error)) << error;
+  ASSERT_EQ(reader.messages(), 10u);
 
-  for (std::size_t i = 0; i < reader.messages().size(); ++i) {
-    const auto& m = reader.messages()[i];
-    const std::uint8_t* p = reader.at(m);
+  std::uint64_t i = 0;
+  reader.for_each([&](const std::uint8_t* p, std::uint16_t len) {
     EXPECT_EQ(p[0], static_cast<std::uint8_t>('A'));
-    EXPECT_EQ(m.length, lob::itch::size_of(lob::itch::MsgType::kAddOrder));
+    EXPECT_EQ(len, lob::itch::size_of(lob::itch::MsgType::kAddOrder));
     // Order references were assigned 1..10 in order.
-    EXPECT_EQ(lob::itch::be64(p + 11), static_cast<std::uint64_t>(i + 1));
-  }
+    EXPECT_EQ(lob::itch::be64(p + 11), i + 1);
+    ++i;
+  });
+  EXPECT_EQ(i, 10u);
 }
 
 TEST(ItchReplay, TruncatedTailIsReportedNotParsed) {
   // The published captures are gigabytes; this project reads a prefix, so the
   // final message is routinely cut mid-body. That must be reported and
-  // skipped, never parsed out of the buffer's end.
+  // skipped, never parsed out of the mapping's end -- which would read past
+  // the last page and take a SIGBUS rather than returning garbage.
   auto bytes = build_capture(50, 0, 0);
-  const std::size_t whole = bytes.size();
-  bytes.resize(whole - 10);  // chop the last message in half
+  bytes.resize(bytes.size() - 10);  // chop the last message in half
   TempFile file(bytes);
 
   ItchFileReader reader;
   std::string error;
-  ASSERT_TRUE(reader.load(file.path(), 1 << 30, error)) << error;
+  ASSERT_TRUE(reader.map(file.path(), 1 << 30, error)) << error;
 
-  EXPECT_EQ(reader.messages().size(), 49u) << "the half message must not be framed";
+  EXPECT_EQ(reader.messages(), 49u) << "the half message must not be framed";
   EXPECT_GT(reader.unparseable_tail_bytes(), 0u);
 }
 
@@ -154,39 +168,52 @@ TEST(ItchReplay, ByteLimitStopsAtAMessageBoundary) {
   const auto bytes = build_capture(200, 0, 0);
   TempFile file(bytes);
 
-  // Read a prefix that lands mid-message.
+  // A prefix that lands mid-message.
   const std::size_t limit = 38 * 20 + 7;
   ItchFileReader reader;
   std::string error;
-  ASSERT_TRUE(reader.load(file.path(), limit, error)) << error;
+  ASSERT_TRUE(reader.map(file.path(), limit, error)) << error;
 
   EXPECT_TRUE(reader.truncated());
-  EXPECT_GT(reader.messages().size(), 0u);
-  // Whatever it framed must be entirely inside the bytes actually read.
-  for (const auto& m : reader.messages()) {
-    EXPECT_LE(m.offset + m.length, limit);
-  }
+  EXPECT_GT(reader.messages(), 0u);
+  EXPECT_LE(reader.size(), limit);
 }
 
 TEST(ItchReplay, RejectsAFileThatIsNotACapture) {
   // Text, not ITCH. The reader must say so rather than emit garbage messages:
   // a length prefix read out of ASCII is a large number, and the guard on
-  // implausible lengths is what stops it walking off the buffer.
-  std::vector<std::uint8_t> junk;
+  // implausible lengths is what stops it walking off the mapping.
   const char* text = "this is not a binary ITCH capture, it is a sentence.\n";
-  junk.assign(reinterpret_cast<const std::uint8_t*>(text),
-              reinterpret_cast<const std::uint8_t*>(text) + std::strlen(text));
+  std::vector<std::uint8_t> junk(
+      reinterpret_cast<const std::uint8_t*>(text),
+      reinterpret_cast<const std::uint8_t*>(text) + std::strlen(text));
   TempFile file(junk);
 
   ItchFileReader reader;
   std::string error;
-  EXPECT_FALSE(reader.load(file.path(), 1 << 30, error));
+  EXPECT_FALSE(reader.map(file.path(), 1 << 30, error));
   EXPECT_FALSE(error.empty());
 }
 
 TEST(ItchReplay, MissingFileIsAnError) {
   ItchFileReader reader;
   std::string error;
-  EXPECT_FALSE(reader.load("/nonexistent/path/to/nothing.itch", 1 << 20, error));
+  EXPECT_FALSE(reader.map("/nonexistent/path/to/nothing.itch", 1 << 20, error));
   EXPECT_NE(error.find("cannot open"), std::string::npos);
+}
+
+TEST(ItchReplay, ReMappingReleasesThePreviousFile) {
+  // map() is allowed to be called twice; the first mapping must be released
+  // rather than leaked, or a long-running process replaying several captures
+  // would exhaust its address space.
+  const auto a = build_capture(20, 0, 0);
+  const auto b = build_capture(35, 0, 0);
+  TempFile fa(a), fb(b);
+
+  ItchFileReader reader;
+  std::string error;
+  ASSERT_TRUE(reader.map(fa.path(), 1 << 30, error)) << error;
+  EXPECT_EQ(reader.messages(), 20u);
+  ASSERT_TRUE(reader.map(fb.path(), 1 << 30, error)) << error;
+  EXPECT_EQ(reader.messages(), 35u) << "counts must reset, not accumulate";
 }
