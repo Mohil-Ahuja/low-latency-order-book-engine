@@ -31,7 +31,12 @@ class OrderRefMap {
   static constexpr std::uint64_t kTombstone = ~0ull;
   static constexpr std::uint32_t kNotFound = ~0u;
 
-  explicit OrderRefMap(std::size_t initial_capacity = 1 << 16) {
+  // Starts small and grows. The default used to be 65,536 entries, which is
+  // fine for one book and catastrophic for ten thousand of them: a real
+  // session's stock locate values run into the thousands, and reserving
+  // 768 KB per symbol up front costs gigabytes for symbols that never
+  // receive an order.
+  explicit OrderRefMap(std::size_t initial_capacity = 64) {
     capacity_ = std::bit_ceil(initial_capacity);
     keys_.assign(capacity_, kEmpty);
     values_.assign(capacity_, 0);

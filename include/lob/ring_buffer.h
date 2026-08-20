@@ -126,6 +126,19 @@ class SpscRing {
     return static_cast<std::size_t>(cached_head_ - tail);
   }
 
+  // Observational depth, safe to call from any thread.
+  //
+  // Distinct from readable() above, which updates the consumer's private
+  // cached_head_ and must therefore only ever be called by the consumer.
+  // Calling that one from another thread to "just check the depth" would be a
+  // genuine data race on a variable the whole design depends on being
+  // single-owner.
+  std::size_t size() const noexcept {
+    const std::uint64_t head = head_.value.load(std::memory_order_acquire);
+    const std::uint64_t tail = tail_.value.load(std::memory_order_acquire);
+    return static_cast<std::size_t>(head - tail);
+  }
+
   static constexpr std::size_t capacity() noexcept { return Capacity; }
 
  private:

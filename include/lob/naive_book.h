@@ -52,6 +52,12 @@ class NaiveBook {
   using BidLevels = std::map<Price, Level, std::greater<Price>>;
   using AskLevels = std::map<Price, Level, std::less<Price>>;
 
+  // Present so the engine can call it uniformly on either book. The naive
+  // implementation has no preallocated storage to warm -- std::map and
+  // unordered_map allocate per node, on the hot path, which is the cost the
+  // optimized book exists to remove.
+  void prepare() {}
+
   void add_order(OrderRef ref, Side side, Price price, Shares shares) {
     auto order = std::make_unique<Order>(Order{ref, price, shares, side});
     apply_delta(side, price, static_cast<std::int64_t>(shares), +1);

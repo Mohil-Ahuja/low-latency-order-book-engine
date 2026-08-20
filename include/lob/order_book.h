@@ -25,11 +25,11 @@
 //
 // The window is deliberately larger than any sane price excursion (4096 ticks,
 // which at a one-cent tick is a $40.96 band). At 24 bytes per level that is
-// 96 KB per side, or about 12 MB across 64 symbols. The levels are zeroed on
-// construction, so that memory is genuinely committed rather than merely
-// reserved -- but it is committed once, at startup, and never grows. The
-// working set that matters is only the handful of levels near the touch, which
-// stay resident in L1.
+// 96 KB per side -- allocated on the first order for that symbol, not at
+// construction, because a real session defines thousands of symbols and
+// reserving for all of them costs gigabytes that mostly go to names which
+// never trade. The working set that matters is only the handful of levels near
+// the touch, which stay resident in L1 regardless of how wide the window is.
 //
 #include <bit>
 #include <cstdint>
@@ -59,27 +59,53 @@ class FastBook {
   };
 
   static constexpr std::uint32_t kNil = ~0u;
-  static constexpr std::size_t kWindowLevels = 4096;
+
+  // 1024 ticks, which at a one-cent tick is a $10.24 band around the opening
+  // price -- comfortably wider than a normal day's range for most names, with
+  // the overflow map handling anything beyond it correctly if slower.
+  //
+  // This was 4096. That looked harmless in isolation and was not: at 24 bytes
+  // per level it made each book 196 KB, and a real session defines around
+  // 8,000 symbols. Allocating them all as the exchange declared them meant
+  // 1.5 GB of zeroing before trading opened, which stalled the book thread
+  // long enough to overflow the ring and drop 4,339 datagrams. The window was
+  // sized for a price excursion no equity makes, and the cost of that
+  // generosity only appeared on real data.
+  static constexpr std::size_t kWindowLevels = 1024;
   static constexpr std::size_t kBitmapWords = kWindowLevels / 64;
 
-  explicit FastBook(Price tick = 100, std::size_t initial_orders = 1 << 14)
-      : tick_(tick), orders_(initial_orders), order_index_(initial_orders * 2) {
-    bid_levels_.resize(kWindowLevels);
-    ask_levels_.resize(kWindowLevels);
-    bid_bitmap_.assign(kBitmapWords, 0);
-    ask_bitmap_.assign(kBitmapWords, 0);
+  // Nothing is allocated until the first order arrives.
+  //
+  // This matters as soon as the engine sees a real feed. A trading session
+  // carries stock locate values into the thousands, and eagerly reserving the
+  // level arrays and order pool for every one of them costs gigabytes -- most
+  // of it for symbols that never trade. Allocation is deferred to the first
+  // order on each symbol, so the resident set tracks the symbols actually
+  // active rather than the ones the exchange has defined.
+  //
+  // "Nothing allocated after startup" is therefore more precisely "nothing
+  // allocated after the first order on a symbol"; the growth is bounded, hits
+  // each symbol once, and never recurs in steady state.
+  explicit FastBook(Price tick = 100, std::size_t initial_orders = 0)
+      : tick_(tick) {
+    if (initial_orders > 0) reserve_orders(initial_orders);
+  }
 
-    // 96 KB per side per symbol; across 64 symbols the level arrays are the
-    // largest thing the book thread walks.
-    advise_huge(bid_levels_.data(), bid_levels_.size() * sizeof(Level));
-    advise_huge(ask_levels_.data(), ask_levels_.size() * sizeof(Level));
-    advise_huge(orders_.data(), orders_.size() * sizeof(PoolOrder));
-
-    // Freelist through the pool, threaded via the `next` field.
-    for (std::size_t i = 0; i + 1 < orders_.size(); ++i)
-      orders_[i].next = static_cast<std::uint32_t>(i + 1);
-    orders_.back().next = kNil;
-    free_head_ = 0;
+  // Allocates this book's storage without needing a price yet.
+  //
+  // Call this when the exchange defines the symbol -- ITCH sends a Stock
+  // Directory message for every symbol before trading opens, which is exactly
+  // what it is for. Doing the allocation then keeps it off the hot path.
+  //
+  // Deferring it to the first order instead was measurably wrong: on a real
+  // session with ~10,000 symbols, thousands of 196 KB zeroing resizes and
+  // their madvise syscalls landed *during* trading, and the optimized book's
+  // p99.9 went to 2.07 ms against the naive book's 55 us -- 37x worse, while
+  // still being 1.7x faster at the median. A latency profile that good at p50
+  // and that bad at p99.9 is worse than a uniformly slower one.
+  void prepare() {
+    ensure_levels();
+    if (orders_.empty()) reserve_orders(1024);
   }
 
   // --- mutation ----------------------------------------------------------
@@ -200,16 +226,39 @@ class FastBook {
     std::uint32_t prev = kNil;
   };
 
+  // Grows the pool and threads the new entries onto the freelist.
+  void reserve_orders(std::size_t target) {
+    const std::size_t old = orders_.size();
+    if (target <= old) return;
+    orders_.resize(target);
+    for (std::size_t i = old; i + 1 < orders_.size(); ++i)
+      orders_[i].next = static_cast<std::uint32_t>(i + 1);
+    orders_.back().next = free_head_;
+    free_head_ = static_cast<std::uint32_t>(old);
+    // Deliberately no madvise here. The pool is small next to the level
+    // arrays, and this runs on every growth -- a syscall per growth is exactly
+    // the kind of cost that does not show up at p50 and dominates p99.9.
+  }
+
+  // Allocates the level arrays and bitmaps if they do not exist yet. Idempotent
+  // and cheap to call.
+  void ensure_levels() {
+    if (!bid_levels_.empty()) return;
+    bid_levels_.resize(kWindowLevels);
+    ask_levels_.resize(kWindowLevels);
+    bid_bitmap_.assign(kBitmapWords, 0);
+    ask_bitmap_.assign(kBitmapWords, 0);
+    advise_huge(bid_levels_.data(), bid_levels_.size() * sizeof(Level));
+    advise_huge(ask_levels_.data(), ask_levels_.size() * sizeof(Level));
+  }
+
   std::uint32_t allocate() {
     if (free_head_ == kNil) {
-      // Growing means the pool was undersized, not that allocation is part of
-      // steady-state behaviour. It happens at most a handful of times.
-      const std::size_t old = orders_.size();
-      orders_.resize(old * 2);
-      for (std::size_t i = old; i + 1 < orders_.size(); ++i)
-        orders_[i].next = static_cast<std::uint32_t>(i + 1);
-      orders_.back().next = kNil;
-      free_head_ = static_cast<std::uint32_t>(old);
+      // Doubling, so growth is amortized and stops happening once a symbol has
+      // reached its working depth. The first allocation on a symbol starts at
+      // 256 rather than 1, since a symbol with any activity at all will have
+      // hundreds of resting orders.
+      reserve_orders(orders_.empty() ? 256 : orders_.size() * 2);
     }
     const std::uint32_t slot = free_head_;
     free_head_ = orders_[slot].next;
@@ -249,6 +298,12 @@ class FastBook {
       if (!create) return nullptr;
       const Price half = static_cast<Price>(kWindowLevels / 2) * tick_;
       base_ = price > half ? price - half : 0;
+
+      // Storage normally already exists, allocated by prepare() when the
+      // exchange defined the symbol. This call covers the case where it did
+      // not -- a feed with no directory messages, or a capture joined
+      // mid-session.
+      ensure_levels();
       windowed_ = true;
     }
 
@@ -287,7 +342,8 @@ class FastBook {
     if (price >= base_) {
       const Price delta = price - base_;
       const std::uint64_t offset = delta / tick_;
-      if (offset < kWindowLevels && static_cast<Price>(offset) * tick_ == delta) {
+      if (offset < kWindowLevels && static_cast<Price>(offset) * tick_ == delta &&
+          !bitmap.empty()) {
         const auto idx = static_cast<std::size_t>(offset);
         bitmap[idx >> 6] &= ~(1ull << (idx & 63));
         return;
@@ -307,6 +363,16 @@ class FastBook {
 
     bool found = false;
     std::size_t best_idx = 0;
+
+    // The arrays only exist once a symbol has received an order. A book that
+    // has seen none is empty, not broken.
+    if (bitmap.empty()) {
+      if (overflow.empty()) return false;
+      const auto it = IsBid ? std::prev(overflow.end()) : overflow.begin();
+      price = it->first;
+      qty = it->second.quantity;
+      return true;
+    }
 
     if constexpr (IsBid) {
       for (std::size_t w = kBitmapWords; w-- > 0;) {
@@ -354,7 +420,7 @@ class FastBook {
   template <typename MapT>
   void collect(const std::vector<Level>& levels, const std::vector<std::uint64_t>& bitmap,
                const std::map<Price, Level>& overflow, MapT& out) const {
-    for (std::size_t w = 0; w < kBitmapWords; ++w) {
+    for (std::size_t w = 0; w < bitmap.size(); ++w) {
       std::uint64_t word = bitmap[w];
       while (word != 0) {
         const auto bit = static_cast<std::size_t>(std::countr_zero(word));

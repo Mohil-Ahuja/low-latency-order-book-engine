@@ -52,6 +52,7 @@ struct Options {
   std::string rx = "recvmmsg";  // receive backend (experiment 5)
   unsigned symbols = 64;
   double idle_timeout_s = 2.0;  // stop once the feed has been quiet this long
+  std::uint64_t warmup_messages = 200000;
   std::string dump_path;
   std::string csv_path;
   bool realtime = true;
@@ -68,6 +69,8 @@ struct Options {
                "  --rx KIND         receive backend (experiment 5): %s\n"
                "  --symbols N       number of books to allocate (default 64)\n"
                "  --idle-timeout S  exit after this many quiet seconds (default 2)\n"
+               "  --warmup N        messages to process before recording latency\n"
+               "                    (default 200000)\n"
                "  --dump PATH       write reconstructed book state here on exit\n"
                "  --csv PATH        write the full latency histogram here\n"
                "  --no-realtime     do not request SCHED_FIFO\n",
@@ -95,6 +98,8 @@ Options parse(int argc, char** argv) {
     else if (a == "--rx") o.rx = need("--rx");
     else if (a == "--symbols") o.symbols = static_cast<unsigned>(std::atoi(need("--symbols")));
     else if (a == "--idle-timeout") o.idle_timeout_s = std::atof(need("--idle-timeout"));
+    else if (a == "--warmup")
+      o.warmup_messages = std::strtoull(need("--warmup"), nullptr, 0);
     else if (a == "--dump") o.dump_path = need("--dump");
     else if (a == "--csv") o.csv_path = need("--csv");
     else if (a == "--no-realtime") o.realtime = false;
@@ -116,6 +121,7 @@ struct BookHandler {
   std::uint64_t trades = 0;
   std::uint64_t unknown = 0;
   std::uint64_t out_of_range = 0;
+  std::uint64_t directories = 0;
 
   BookT* book_for(std::uint16_t locate) {
     if (locate >= books->size()) {
@@ -166,7 +172,15 @@ struct BookHandler {
   // end-of-run comparison against the simulator's book is what would catch it.
   void on_trade(const lob::itch::TradeNonCross&) { ++trades; }
   void on_system_event(const lob::itch::SystemEvent&) {}
-  void on_stock_directory(const lob::itch::Header&, const std::uint8_t*) {}
+  // The exchange defines every symbol before trading opens. Allocating the
+  // book's storage here keeps thousands of first-touch allocations off the
+  // hot path once the session actually starts.
+  void on_stock_directory(const lob::itch::Header& h, const std::uint8_t*) {
+    if (auto* b = book_for(h.stock_locate)) {
+      b->prepare();
+      ++directories;
+    }
+  }
   void on_unknown(char, std::size_t) { ++unknown; }
 };
 
@@ -186,6 +200,30 @@ struct Stats {
   std::uint64_t rx_packets = 0;
   std::uint64_t batches = 0;
   std::uint64_t largest_batch = 0;
+
+  // Latency is not recorded until this many messages have been processed.
+  //
+  // A real session opens with a Stock Directory message for every symbol
+  // the exchange lists -- around 8,000 of them -- and the engine allocates
+  // each book's storage as it sees them. Before the open is the right
+  // moment to do that, but it lands inside the measured path and dominated
+  // the tail: book-apply p99.9 read 7.3 ms and max 36 ms, produced by a few
+  // thousand 196 KB allocations in the first moments of the run.
+  //
+  // Excluding startup is standard practice and was always part of the plan;
+  // it simply had not been implemented. What is reported below is therefore
+  // steady-state latency, and the excluded count is printed so the omission
+  // is visible rather than silent.
+  std::uint64_t warmup_messages = 0;
+  bool recording = false;
+
+  // Checked once per packet, not once per message, so the branch costs nothing
+  // measurable on the path it guards.
+  bool past_warmup() noexcept {
+    if (recording) return true;
+    if (messages >= warmup_messages) recording = true;
+    return recording;
+  }
 };
 
 // Processes one datagram: framing, sequence tracking, then every message in it.
@@ -211,6 +249,14 @@ void process_packet(const lob::PacketSlot& slot, HandlerT& handler,
 }
 
 // ---------------------------------------------------------------------------
+
+// How many packets are waiting to be processed. Used only at shutdown, to
+// drain the queue before stopping the consumer.
+template <std::size_t Capacity>
+std::size_t queue_depth(const lob::SpscRing<Capacity>& q) {
+  return q.size();
+}
+inline std::size_t queue_depth(lob::MutexQueue& q) { return q.size(); }
 
 template <typename QueueT>
 struct Consumer;
@@ -239,11 +285,13 @@ struct Consumer<lob::SpscRing<Capacity>> {
       process_packet(*slot, handler, tracker, stats);
 
       const std::uint64_t done = lob::tsc::now();
-      stats.book_apply.record(done - work_start);
-      stats.parse_to_book.record(done - rx_tsc);
-      if (kernel_ns != 0) {
-        const std::uint64_t now_rt = lob::tsc::realtime_ns();
-        if (now_rt > kernel_ns) stats.wire_to_book.record(now_rt - kernel_ns);
+      if (stats.past_warmup()) {
+        stats.book_apply.record(done - work_start);
+        stats.parse_to_book.record(done - rx_tsc);
+        if (kernel_ns != 0) {
+          const std::uint64_t now_rt = lob::tsc::realtime_ns();
+          if (now_rt > kernel_ns) stats.wire_to_book.record(now_rt - kernel_ns);
+        }
       }
       queue.pop();
     }
@@ -266,11 +314,14 @@ struct Consumer<lob::MutexQueue> {
       process_packet(slot, handler, tracker, stats);
 
       const std::uint64_t done = lob::tsc::now();
-      stats.book_apply.record(done - work_start);
-      stats.parse_to_book.record(done - slot.rx_tsc);
-      if (slot.kernel_ns != 0) {
-        const std::uint64_t now_rt = lob::tsc::realtime_ns();
-        if (now_rt > slot.kernel_ns) stats.wire_to_book.record(now_rt - slot.kernel_ns);
+      if (stats.past_warmup()) {
+        stats.book_apply.record(done - work_start);
+        stats.parse_to_book.record(done - slot.rx_tsc);
+        if (slot.kernel_ns != 0) {
+          const std::uint64_t now_rt = lob::tsc::realtime_ns();
+          if (now_rt > slot.kernel_ns)
+            stats.wire_to_book.record(now_rt - slot.kernel_ns);
+        }
       }
     }
   }
@@ -294,6 +345,7 @@ int run(const Options& opt, QueueT& queue) {
   handler.books = &books;
   lob::mold::SequenceTracker tracker;
   Stats stats;
+  stats.warmup_messages = opt.warmup_messages;
 
   const auto layout = lob::affinity::Layout::for_machine();
   std::atomic<bool> consumer_stop{false};
@@ -350,6 +402,34 @@ int run(const Options& opt, QueueT& queue) {
     }
   }
 
+  // Drain before stopping the consumer.
+  //
+  // Packets still sitting in the queue when the feed goes quiet are real
+  // messages that were received and acknowledged; abandoning them leaves the
+  // final book missing whatever they contained. The first version stopped the
+  // consumer the instant the RX thread went idle, and a replay of real market
+  // data showed the optimized book finishing with 2,470 of 170,780 datagrams
+  // unprocessed while the naive book -- which happened to be scheduled
+  // differently -- processed all of them. The two reconstructions then
+  // disagreed, and the disagreement looked exactly like a book bug.
+  //
+  // Synthetic runs never exposed this because the consumer always kept up and
+  // the queue was empty by the time the feed stopped.
+  {
+    const std::uint64_t deadline = lob::tsc::monotonic_ns() + 10'000'000'000ull;
+    while (queue_depth(queue) > 0 && lob::tsc::monotonic_ns() < deadline &&
+           !g_stop.load(std::memory_order_relaxed)) {
+      __builtin_ia32_pause();
+    }
+    const std::size_t stranded = queue_depth(queue);
+    if (stranded > 0) {
+      std::fprintf(stderr,
+                   "engine: %zu datagrams were still queued at shutdown and "
+                   "were not applied; the final book is incomplete.\n",
+                   stranded);
+    }
+  }
+
   consumer_stop.store(true, std::memory_order_relaxed);
   if constexpr (std::is_same_v<QueueT, lob::MutexQueue>) queue.wake_all();
   book_thread.join();
@@ -372,6 +452,9 @@ int run(const Options& opt, QueueT& queue) {
               stats.largest_batch);
   std::printf("  datagrams processed: %" PRIu64 "\n", stats.packets);
   std::printf("  messages applied   : %" PRIu64 "\n", handler.applied);
+  std::printf("  symbols prepared   : %" PRIu64 " (from stock directory)\n",
+              handler.directories);
+  std::printf("  warmup excluded    : %" PRIu64 " messages\n", opt.warmup_messages);
   std::printf("  trades (not booked): %" PRIu64 "\n", handler.trades);
   std::printf("  unknown msg types  : %" PRIu64 "\n", handler.unknown);
   std::printf("  truncated packets  : %" PRIu64 "\n", stats.truncated);

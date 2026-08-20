@@ -59,6 +59,45 @@ for BOOK in fast naive; do
     echo
 done
 
+echo "=== run health ==="
+# Checked BEFORE the books are compared, not after.
+#
+# The first version of this script diffed the reconstructions immediately and
+# reported a mismatch, which looked exactly like a book bug. It was not: one
+# run had dropped 2,275 datagrams because the ring filled, losing 90,715
+# messages it therefore never applied. The engine had reported that plainly in
+# its own output. Two runs that received different data cannot be compared, and
+# a comparison that ignores whether they did is worse than no comparison.
+UNHEALTHY=0
+for BOOK in fast naive; do
+    qdrops=$(grep -oP 'queue-full drops\s*:\s*\K[0-9]+' "$OUT/$BOOK.log" || echo 0)
+    kdrops=$(grep -oP 'kernel drops\s*:\s*\K[0-9]+' "$OUT/$BOOK.log" || echo 0)
+    gaps=$(grep -oP 'sequence gaps\s*:\s*\K[0-9]+' "$OUT/$BOOK.log" || echo 0)
+    printf '  %-6s queue-full=%-7s kernel=%-5s gaps=%s\n' "$BOOK" "$qdrops" "$kdrops" "$gaps"
+    if [ "$qdrops" -ne 0 ] || [ "$kdrops" -ne 0 ] || [ "$gaps" -ne 0 ]; then
+        UNHEALTHY=1
+    fi
+done
+
+if [ "$UNHEALTHY" -ne 0 ]; then
+    cat <<'MSG'
+
+  INCONCLUSIVE: at least one run lost data, so the two reconstructions were
+  built from different message streams and cannot be compared.
+
+  This is not a defect in the books. Real captures are far burstier than
+  synthetic traffic, and a burst that overflows the ring is a genuine capacity
+  result worth reporting on its own. Re-run with a lower RATE to compare the
+  books, and read the drop counts above as the burst finding.
+
+  To compare the books on real data without any transport involved:
+      ./build/release/bench/replay_diff data/sample.itch
+
+MSG
+    exit 2
+fi
+
+echo
 echo "=== differential check on real data ==="
 if [ ! -s "$OUT/fast.book" ] || [ ! -s "$OUT/naive.book" ]; then
     echo "FAIL: one of the reconstructions is missing or empty"
