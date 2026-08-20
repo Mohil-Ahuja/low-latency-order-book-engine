@@ -135,7 +135,19 @@ class Clock {
   std::uint64_t overhead_ticks_ = 0;
 };
 
-// Wall clock, for correlating with kernel SO_TIMESTAMPNS values.
+// SO_TIMESTAMPNS reports against CLOCK_REALTIME, not CLOCK_MONOTONIC. Mixing
+// the two silently produces a "wire to book" latency that is really the offset
+// between two unrelated epochs, so kernel timestamps must be differenced
+// against this and nothing else.
+inline std::uint64_t realtime_ns() noexcept {
+  timespec ts{};
+  ::clock_gettime(CLOCK_REALTIME, &ts);
+  return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ull +
+         static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+// Monotonic clock, used for pacing and calibration. Never affected by NTP
+// steps, unlike realtime_ns().
 inline std::uint64_t monotonic_ns() noexcept {
   timespec ts{};
   ::clock_gettime(CLOCK_MONOTONIC, &ts);

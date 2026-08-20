@@ -1,0 +1,412 @@
+//
+// Order book reconstruction engine.
+//
+// Two pinned threads. The RX thread does nothing but drain the socket and
+// hand packets on; the book thread does all the parsing and book maintenance.
+// The split exists so a slow consumer can never stall the reader -- if the
+// book thread falls behind, packets queue or drop, but the kernel's receive
+// buffer keeps being drained.
+//
+// The queue type is a template parameter rather than an interface so that the
+// mutex and lock-free variants compile to genuinely different code with no
+// indirect call in either. Experiment 2 compares them; if one of them paid for
+// a virtual dispatch the comparison would be measuring the wrong thing.
+//
+#include <algorithm>
+#include <atomic>
+#include <cinttypes>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+#include "lob/affinity.h"
+#include "lob/book_dump.h"
+#include "lob/histogram.h"
+#include "lob/itch.h"
+#include "lob/moldudp64.h"
+#include "lob/mutex_queue.h"
+#include "lob/naive_book.h"
+#include "lob/net.h"
+#include "lob/ring_buffer.h"
+#include "lob/tsc.h"
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+void on_signal(int) { g_stop.store(true, std::memory_order_relaxed); }
+
+struct Options {
+  std::string group = lob::net::kDefaultGroup;
+  std::uint16_t port = lob::net::kDefaultPort;
+  std::string iface = "127.0.0.1";
+  std::string queue = "spsc";  // "spsc" or "mutex"
+  unsigned symbols = 64;
+  double idle_timeout_s = 2.0;  // stop once the feed has been quiet this long
+  std::string dump_path;
+  std::string csv_path;
+  bool realtime = true;
+};
+
+[[noreturn]] void usage(const char* argv0) {
+  std::fprintf(stderr,
+               "usage: %s [options]\n"
+               "  --group ADDR      multicast group (default %s)\n"
+               "  --port N          udp port (default %u)\n"
+               "  --iface ADDR      interface to join on (default 127.0.0.1)\n"
+               "  --queue KIND      spsc | mutex   (experiment 2)\n"
+               "  --symbols N       number of books to allocate (default 64)\n"
+               "  --idle-timeout S  exit after this many quiet seconds (default 2)\n"
+               "  --dump PATH       write reconstructed book state here on exit\n"
+               "  --csv PATH        write the full latency histogram here\n"
+               "  --no-realtime     do not request SCHED_FIFO\n",
+               argv0, lob::net::kDefaultGroup, lob::net::kDefaultPort);
+  std::exit(2);
+}
+
+Options parse(int argc, char** argv) {
+  Options o;
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    auto need = [&](const char* name) -> const char* {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "%s requires a value\n", name);
+        usage(argv[0]);
+      }
+      return argv[++i];
+    };
+    if (a == "--group") o.group = need("--group");
+    else if (a == "--port") o.port = static_cast<std::uint16_t>(std::atoi(need("--port")));
+    else if (a == "--iface") o.iface = need("--iface");
+    else if (a == "--queue") o.queue = need("--queue");
+    else if (a == "--symbols") o.symbols = static_cast<unsigned>(std::atoi(need("--symbols")));
+    else if (a == "--idle-timeout") o.idle_timeout_s = std::atof(need("--idle-timeout"));
+    else if (a == "--dump") o.dump_path = need("--dump");
+    else if (a == "--csv") o.csv_path = need("--csv");
+    else if (a == "--no-realtime") o.realtime = false;
+    else usage(argv[0]);
+  }
+  if (o.queue != "spsc" && o.queue != "mutex") usage(argv[0]);
+  return o;
+}
+
+// Applies decoded ITCH messages to the per-symbol books.
+struct BookHandler {
+  std::vector<lob::baseline::NaiveBook>* books = nullptr;
+
+  std::uint64_t applied = 0;
+  std::uint64_t trades = 0;
+  std::uint64_t unknown = 0;
+  std::uint64_t out_of_range = 0;
+
+  lob::baseline::NaiveBook* book_for(std::uint16_t locate) {
+    if (locate >= books->size()) {
+      ++out_of_range;
+      return nullptr;
+    }
+    return &(*books)[locate];
+  }
+
+  void on_add_order(const lob::itch::AddOrder& m) {
+    if (auto* b = book_for(m.hdr.stock_locate)) {
+      b->add_order(m.order_ref, m.side, m.price, m.shares);
+      ++applied;
+    }
+  }
+  void on_order_executed(const lob::itch::OrderExecuted& m) {
+    if (auto* b = book_for(m.hdr.stock_locate)) {
+      b->execute(m.order_ref, m.executed_shares);
+      ++applied;
+    }
+  }
+  void on_order_executed_price(const lob::itch::OrderExecutedPrice& m) {
+    if (auto* b = book_for(m.hdr.stock_locate)) {
+      b->execute(m.order_ref, m.executed_shares);
+      ++applied;
+    }
+  }
+  void on_order_cancel(const lob::itch::OrderCancel& m) {
+    if (auto* b = book_for(m.hdr.stock_locate)) {
+      b->cancel_shares(m.order_ref, m.canceled_shares);
+      ++applied;
+    }
+  }
+  void on_order_delete(const lob::itch::OrderDelete& m) {
+    if (auto* b = book_for(m.hdr.stock_locate)) {
+      b->delete_order(m.order_ref);
+      ++applied;
+    }
+  }
+  void on_order_replace(const lob::itch::OrderReplace& m) {
+    if (auto* b = book_for(m.hdr.stock_locate)) {
+      b->replace(m.original_order_ref, m.new_order_ref, m.price, m.shares);
+      ++applied;
+    }
+  }
+  // A non-cross trade prints against hidden liquidity and must NOT touch the
+  // book. Applying it here would be an easy and plausible mistake, and the
+  // end-of-run comparison against the simulator's book is what would catch it.
+  void on_trade(const lob::itch::TradeNonCross&) { ++trades; }
+  void on_system_event(const lob::itch::SystemEvent&) {}
+  void on_stock_directory(const lob::itch::Header&, const std::uint8_t*) {}
+  void on_unknown(char, std::size_t) { ++unknown; }
+};
+
+struct Stats {
+  lob::Histogram parse_to_book;  // rx_tsc -> book updated, in TSC ticks
+  lob::Histogram wire_to_book;   // kernel timestamp -> book updated, in ns
+  // Just the work: framing, decode and book application, with no queue wait
+  // included. Subtracting this from parse_to_book gives the time a packet
+  // spent sitting in the ring, which separates "the book is slow" from "the
+  // consumer could not get to it" -- two problems with entirely different
+  // fixes, and indistinguishable in the end-to-end number alone.
+  lob::Histogram book_apply;
+  std::uint64_t packets = 0;
+  std::uint64_t messages = 0;
+  std::uint64_t truncated = 0;
+  std::uint64_t queue_full_drops = 0;
+  std::uint64_t rx_packets = 0;
+};
+
+// Processes one datagram: framing, sequence tracking, then every message in it.
+void process_packet(const lob::PacketSlot& slot, BookHandler& handler,
+                    lob::mold::SequenceTracker& tracker, Stats& stats) {
+  lob::mold::PacketHeader hdr;
+  if (!lob::mold::parse_header(slot.data, slot.len, hdr)) return;
+
+  const auto verdict = tracker.observe(hdr);
+  if (verdict.kind == lob::mold::SequenceTracker::Verdict::Kind::kDuplicate) return;
+
+  lob::mold::MessageIterator it(slot.data + lob::mold::kHeaderSize,
+                                slot.len - lob::mold::kHeaderSize);
+  std::uint16_t len = 0;
+  bool truncated = false;
+  while (const std::uint8_t* msg = it.next(len, truncated)) {
+    lob::itch::decode(msg, len, handler);
+    ++stats.messages;
+  }
+  if (truncated) ++stats.truncated;
+  ++stats.packets;
+}
+
+// ---------------------------------------------------------------------------
+
+template <typename QueueT>
+struct Consumer;
+
+// Lock-free path: busy-poll. There is nothing to block on, and a sleeping
+// consumer would add its own wakeup latency to every measurement.
+template <std::size_t Capacity>
+struct Consumer<lob::SpscRing<Capacity>> {
+  static void run(lob::SpscRing<Capacity>& queue, BookHandler& handler,
+                  lob::mold::SequenceTracker& tracker, Stats& stats,
+                  const std::atomic<bool>& stop) {
+    while (!stop.load(std::memory_order_relaxed)) {
+      const lob::PacketSlot* slot = queue.peek();
+      if (slot == nullptr) {
+        // Nothing to do. The pause hint yields the pipeline to the sibling
+        // hyperthread and avoids a memory-order-violation stall on exit from
+        // the spin, without involving the scheduler.
+        __builtin_ia32_pause();
+        continue;
+      }
+      const std::uint64_t kernel_ns = slot->kernel_ns;
+      const std::uint64_t rx_tsc = slot->rx_tsc;
+
+      const std::uint64_t work_start = lob::tsc::now();
+      process_packet(*slot, handler, tracker, stats);
+
+      const std::uint64_t done = lob::tsc::now();
+      stats.book_apply.record(done - work_start);
+      stats.parse_to_book.record(done - rx_tsc);
+      if (kernel_ns != 0) {
+        const std::uint64_t now_rt = lob::tsc::realtime_ns();
+        if (now_rt > kernel_ns) stats.wire_to_book.record(now_rt - kernel_ns);
+      }
+      queue.pop();
+    }
+  }
+};
+
+// Naive path: block on the condition variable, as the straightforward
+// implementation would.
+template <>
+struct Consumer<lob::MutexQueue> {
+  static void run(lob::MutexQueue& queue, BookHandler& handler,
+                  lob::mold::SequenceTracker& tracker, Stats& stats,
+                  const std::atomic<bool>& stop) {
+    lob::PacketSlot slot{};
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (!queue.pop(slot, stop)) continue;
+
+      const std::uint64_t work_start = lob::tsc::now();
+      process_packet(slot, handler, tracker, stats);
+
+      const std::uint64_t done = lob::tsc::now();
+      stats.book_apply.record(done - work_start);
+      stats.parse_to_book.record(done - slot.rx_tsc);
+      if (slot.kernel_ns != 0) {
+        const std::uint64_t now_rt = lob::tsc::realtime_ns();
+        if (now_rt > slot.kernel_ns) stats.wire_to_book.record(now_rt - slot.kernel_ns);
+      }
+    }
+  }
+};
+
+template <typename QueueT>
+int run(const Options& opt, QueueT& queue) {
+  lob::net::MulticastReceiver receiver;
+  if (auto err = receiver.open(opt.group, opt.port, opt.iface)) {
+    std::fprintf(stderr, "engine: %s\n", err.what.c_str());
+    return 1;
+  }
+  receiver.set_recv_timeout(100);
+
+  std::vector<lob::baseline::NaiveBook> books(opt.symbols);
+  BookHandler handler;
+  handler.books = &books;
+  lob::mold::SequenceTracker tracker;
+  Stats stats;
+
+  const auto layout = lob::affinity::Layout::for_machine();
+  std::atomic<bool> consumer_stop{false};
+
+  std::thread book_thread([&] {
+    const auto st = lob::affinity::apply(layout.book_core, "lob-book", opt.realtime);
+    std::printf("engine: book thread pinned=%s core=%d realtime=%s\n",
+                st.pinned ? "yes" : "no", st.core, st.realtime ? "yes" : "no");
+    Consumer<QueueT>::run(queue, handler, tracker, stats, consumer_stop);
+  });
+
+  const auto rx_status = lob::affinity::apply(layout.rx_core, "lob-rx", opt.realtime);
+  std::printf("engine: rx   thread pinned=%s core=%d realtime=%s\n",
+              rx_status.pinned ? "yes" : "no", rx_status.core,
+              rx_status.realtime ? "yes" : "no");
+  std::printf("engine: listening on %s:%u, queue=%s\n", opt.group.c_str(), opt.port,
+              opt.queue.c_str());
+
+  std::vector<std::uint8_t> buf(2048);
+  const auto idle_limit_ns = static_cast<std::uint64_t>(opt.idle_timeout_s * 1e9);
+  std::uint64_t last_packet_ns = lob::tsc::monotonic_ns();
+  bool saw_any = false;
+
+  while (!g_stop.load(std::memory_order_relaxed)) {
+    std::uint64_t kernel_ns = 0;
+    const ssize_t n = receiver.recv_one(buf.data(), buf.size(), kernel_ns);
+    const std::uint64_t rx_tsc = lob::tsc::now();
+
+    if (n <= 0) {
+      // Timeout. Only start the idle countdown after the first packet, so the
+      // engine can be launched before the simulator without exiting early.
+      if (saw_any && lob::tsc::monotonic_ns() - last_packet_ns > idle_limit_ns) break;
+      continue;
+    }
+
+    saw_any = true;
+    last_packet_ns = lob::tsc::monotonic_ns();
+    ++stats.rx_packets;
+
+    if (!queue.try_push(buf.data(), static_cast<std::uint32_t>(n), rx_tsc, kernel_ns, 0)) {
+      // The consumer is behind. Dropping here is a deliberate policy: blocking
+      // would stall the reader and turn our own slowness into kernel drops,
+      // which is both worse and harder to attribute.
+      ++stats.queue_full_drops;
+    }
+  }
+
+  consumer_stop.store(true, std::memory_order_relaxed);
+  if constexpr (std::is_same_v<QueueT, lob::MutexQueue>) queue.wake_all();
+  book_thread.join();
+
+  // ---- reporting --------------------------------------------------------
+  const auto clock = lob::tsc::Clock::calibrate(100);
+  const std::uint32_t kdrops = receiver.kernel_drops();
+
+  std::printf("\nengine summary (queue=%s)\n", opt.queue.c_str());
+  std::printf("  datagrams received : %" PRIu64 "\n", stats.rx_packets);
+  std::printf("  datagrams processed: %" PRIu64 "\n", stats.packets);
+  std::printf("  messages applied   : %" PRIu64 "\n", handler.applied);
+  std::printf("  trades (not booked): %" PRIu64 "\n", handler.trades);
+  std::printf("  unknown msg types  : %" PRIu64 "\n", handler.unknown);
+  std::printf("  truncated packets  : %" PRIu64 "\n", stats.truncated);
+  std::printf("  queue-full drops   : %" PRIu64 "\n", stats.queue_full_drops);
+  std::printf("  kernel drops       : %u\n", kdrops);
+  std::printf("  sequence gaps      : %" PRIu64 " (%" PRIu64 " messages missing)\n",
+              tracker.gaps(), tracker.missing_messages());
+  std::printf("  duplicates         : %" PRIu64 "\n", tracker.duplicates());
+
+  if (kdrops > 0) {
+    std::printf(
+        "\n  NOTE: %u datagrams were dropped by the kernel because our receive\n"
+        "  buffer filled. Those are our own losses, not the feed's, and the\n"
+        "  sequence gaps above include them.\n",
+        kdrops);
+  }
+
+  stats.book_apply.write_summary(stdout, "book-apply (framing + decode + book, no queue wait)",
+                                 clock.ticks_per_ns());
+  std::printf("  per message        : %.0f ns at p50 (packet p50 / %.0f msgs)\n",
+              clock.to_ns(stats.book_apply.quantile(0.50)) /
+                  std::max(1.0, static_cast<double>(stats.messages) /
+                                    static_cast<double>(std::max<std::uint64_t>(stats.packets, 1))),
+              static_cast<double>(stats.messages) /
+                  static_cast<double>(std::max<std::uint64_t>(stats.packets, 1)));
+
+  stats.parse_to_book.write_summary(stdout, "parse-to-book (rx -> book updated, includes queue wait)",
+                                    clock.ticks_per_ns());
+  // wire_to_book is recorded in nanoseconds already, so it needs no scaling.
+  stats.wire_to_book.write_summary(
+      stdout, "wire-to-book (kernel timestamp -> book updated)", 1.0);
+
+  if (!opt.csv_path.empty()) {
+    std::FILE* f = std::fopen(opt.csv_path.c_str(), "w");
+    if (f) {
+      stats.parse_to_book.write_csv(f, clock.ticks_per_ns());
+      std::fclose(f);
+      std::printf("\n  histogram          : %s\n", opt.csv_path.c_str());
+    }
+  }
+
+  if (!opt.dump_path.empty()) {
+    std::FILE* f = std::fopen(opt.dump_path.c_str(), "w");
+    if (!f) {
+      std::fprintf(stderr, "engine: cannot write %s\n", opt.dump_path.c_str());
+      return 1;
+    }
+    for (std::size_t i = 0; i < books.size(); ++i) {
+      // Reconstruct the generator's four-letter naming so the dumps line up.
+      char name[4];
+      unsigned idx = static_cast<unsigned>(i);
+      for (int k = 3; k >= 0; --k) {
+        name[k] = static_cast<char>('A' + (idx % 26));
+        idx /= 26;
+      }
+      lob::dump_book(f, std::string(name, 4), books[i]);
+    }
+    std::fclose(f);
+    std::printf("  reconstruction     : %s\n", opt.dump_path.c_str());
+  }
+
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const Options opt = parse(argc, argv);
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+
+  if (opt.queue == "mutex") {
+    lob::MutexQueue queue(8192);
+    return run(opt, queue);
+  }
+  // 2048 slots of 2KB is 4MB. Deliberately smaller than this CPU's 12MB L3:
+  // a ring larger than the last-level cache turns every slot touch into a miss.
+  static lob::SpscRing<2048> ring;
+  return run(opt, ring);
+}
