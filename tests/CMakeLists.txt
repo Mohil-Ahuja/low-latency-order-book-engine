@@ -28,3 +28,9 @@ add_test(NAME differential_fuzz COMMAND differential_fuzz)
 add_executable(sequence_tracker_test sequence_tracker_test.cpp)
 target_link_libraries(sequence_tracker_test PRIVATE lob_core GTest::gtest_main)
 add_test(NAME sequence_tracker COMMAND sequence_tracker_test)
+
+# The BinaryFILE reader, tested against a generated capture so it does not
+# depend on a multi-gigabyte download being present.
+add_executable(replay_test replay_test.cpp)
+target_link_libraries(replay_test PRIVATE lob_core lob_paths GTest::gtest_main)
+add_test(NAME replay COMMAND replay_test)

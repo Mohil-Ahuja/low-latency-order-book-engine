@@ -42,6 +42,7 @@
 #include "lob/net.h"
 #include "lob/tsc.h"
 #include "src/feedsim/generator.h"
+#include "src/feedsim/replay.h"
 
 namespace {
 
@@ -59,6 +60,8 @@ struct Options {
   double drop_rate = 0.0;    // fraction of datagrams deliberately not sent
   unsigned pin_core = 1;
   unsigned msgs_per_packet = 40;
+  std::string replay_path;   // real ITCH capture to publish instead of synthetic
+  std::size_t replay_limit = 1500ull * 1024 * 1024;
   std::string dump_path;     // where to write ground truth
 };
 
@@ -76,7 +79,10 @@ struct Options {
                "                     to exercise gap detection (default 0)\n"
                "  --batch N          messages per datagram (default 40)\n"
                "  --pin-core N       cpu to pin the sender to (default 1)\n"
-               "  --dump PATH        write ground-truth book state here on exit\n",
+               "  --dump PATH        write ground-truth book state here on exit\n"
+               "  --replay PATH      publish a real ITCH BinaryFILE capture\n"
+               "                     instead of synthetic data\n"
+               "  --replay-limit N   bytes of the capture to load (default 1.5G)\n",
                argv0, lob::net::kDefaultGroup, lob::net::kDefaultPort);
   std::exit(2);
 }
@@ -103,6 +109,9 @@ Options parse(int argc, char** argv) {
     else if (a == "--batch") o.msgs_per_packet = static_cast<unsigned>(std::atoi(need("--batch")));
     else if (a == "--pin-core") o.pin_core = static_cast<unsigned>(std::atoi(need("--pin-core")));
     else if (a == "--dump") o.dump_path = need("--dump");
+    else if (a == "--replay") o.replay_path = need("--replay");
+    else if (a == "--replay-limit")
+      o.replay_limit = static_cast<std::size_t>(std::strtoull(need("--replay-limit"), nullptr, 0));
     else usage(argv[0]);
   }
   if (o.rate <= 0 || o.msgs_per_packet == 0) usage(argv[0]);
@@ -152,7 +161,9 @@ int main(int argc, char** argv) {
   // Roughly 44 bytes per message plus framing; reserve generously so the
   // buffer never reallocates mid-generation.
   const std::size_t estimated_bytes =
-      static_cast<std::size_t>(target_messages) * 48 + (1u << 16);
+      opt.replay_path.empty()
+          ? static_cast<std::size_t>(target_messages) * 48 + (1u << 16)
+          : std::size_t{1} << 16;
   if (estimated_bytes > (2ull << 30)) {
     std::fprintf(stderr,
                  "feedsim: %.1f GB of pre-generated traffic requested.\n"
@@ -162,9 +173,11 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::printf("feedsim: pre-generating %" PRIu64 " messages (%.0f MB)...\n",
-              target_messages,
-              static_cast<double>(estimated_bytes) / (1024.0 * 1024.0));
+  if (opt.replay_path.empty()) {
+    std::printf("feedsim: pre-generating %" PRIu64 " messages (%.0f MB)...\n",
+                target_messages,
+                static_cast<double>(estimated_bytes) / (1024.0 * 1024.0));
+  }
 
   std::vector<std::uint8_t> flat;
   flat.reserve(estimated_bytes);
@@ -173,7 +186,9 @@ int main(int argc, char** argv) {
 
   const std::uint64_t gen_start = lob::tsc::monotonic_ns();
 
-  {
+  // Skipped entirely when replaying: generating a stream only to discard it
+  // would waste minutes on a large --rate.
+  if (opt.replay_path.empty()) {
     std::uint64_t sequence = 1;
     std::uint64_t message_index = 0;
     std::uint8_t msg[64];
@@ -228,11 +243,76 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- phase 1b: replay a real capture instead ---------------------------
+  //
+  // When --replay is given the synthetic stream above is discarded and the
+  // packets are rebuilt from the file. The framing, pacing and send loop are
+  // identical; only where the message bytes came from differs, so a replayed
+  // run and a synthetic run are directly comparable.
+  if (!opt.replay_path.empty()) {
+    flat.clear();
+    packets.clear();
+
+    lob::feedsim::ItchFileReader reader;
+    std::string error;
+    if (!reader.load(opt.replay_path, opt.replay_limit, error)) {
+      std::fprintf(stderr, "feedsim: %s\n", error.c_str());
+      return 1;
+    }
+
+    const auto& msgs = reader.messages();
+    std::printf("feedsim: replaying %zu messages from %s%s\n", msgs.size(),
+                opt.replay_path.c_str(),
+                reader.truncated() ? " (prefix of a larger capture)" : "");
+    if (reader.unparseable_tail_bytes() > 0) {
+      // Expected when the file is a truncated prefix: the last message is cut
+      // mid-body. Reported rather than ignored, because the same symptom on a
+      // complete file would mean the framing assumption is wrong.
+      std::printf("feedsim: %llu trailing bytes were not a complete message\n",
+                  static_cast<unsigned long long>(reader.unparseable_tail_bytes()));
+    }
+
+    // Real message mix, for comparison against the synthetic proportions.
+    std::printf("feedsim: message mix ");
+    for (const char t : {'A', 'F', 'E', 'C', 'X', 'D', 'U', 'P'}) {
+      const auto c = reader.type_counts()[static_cast<unsigned char>(t)];
+      if (c > 0)
+        std::printf("%c=%.1f%% ", t,
+                    100.0 * static_cast<double>(c) / static_cast<double>(msgs.size()));
+    }
+    std::printf("\n");
+
+    flat.reserve(reader.messages().size() * 48 + (1u << 16));
+    packets.reserve(msgs.size() / opt.msgs_per_packet + 2);
+
+    std::uint64_t sequence = 1;
+    std::size_t i = 0;
+    while (i < msgs.size()) {
+      lob::mold::PacketBuilder builder("NASDAQITCH", sequence);
+      const std::uint64_t first_message = i;
+
+      while (builder.count() < opt.msgs_per_packet && i < msgs.size()) {
+        std::uint8_t* slot = builder.reserve(msgs[i].length);
+        if (slot == nullptr) break;  // packet full: close it and start another
+        std::memcpy(slot, reader.at(msgs[i]), msgs[i].length);
+        ++i;
+      }
+      if (builder.empty()) break;
+
+      std::size_t len = 0;
+      const std::uint8_t* data = builder.finish(len);
+      const auto offset = static_cast<std::uint32_t>(flat.size());
+      flat.insert(flat.end(), data, data + len);
+      packets.push_back(Packet{offset, static_cast<std::uint32_t>(len), first_message,
+                               builder.count()});
+      sequence += builder.count();
+    }
+  }
+
   const double gen_seconds =
       static_cast<double>(lob::tsc::monotonic_ns() - gen_start) / 1e9;
-  std::printf("feedsim: generated %zu datagrams in %.2f s (%.0f msg/s while generating)\n",
-              packets.size(), gen_seconds,
-              static_cast<double>(gen.messages_emitted()) / gen_seconds);
+  std::printf("feedsim: prepared %zu datagrams in %.2f s\n", packets.size(),
+              gen_seconds);
 
   // ---- phase 2: send on schedule, doing nothing else ---------------------
 
