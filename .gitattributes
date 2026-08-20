@@ -1,0 +1,17 @@
+# This project is built and run under Linux (WSL2). CRLF in a shell script
+# makes bash fail with an unreadable "\r: command not found", so line endings
+# are pinned to LF everywhere regardless of the checkout platform.
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.py    text eol=lf
+*.cpp   text eol=lf
+*.h     text eol=lf
+*.cmake text eol=lf
+*.yml   text eol=lf
+CMakeLists.txt text eol=lf
+
+# Real ITCH captures are binary and must never be transformed.
+*.itch  binary
+*.bin   binary
+*.gz    binary
