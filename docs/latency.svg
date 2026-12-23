@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 250" width="760" height="250" font-family="system-ui,-apple-system,Segoe UI,sans-serif" role="img" aria-label="Median time to apply one packet. Real NASDAQ messages: array book 4.7 microseconds, std::map book 6.7. Simulated feed: 7.4 and 26.5.">
+<rect width="760" height="250" rx="6" fill="#ffffff"/>
+<text x="24" y="34" font-size="16" font-weight="600" fill="#191919">Median time to apply one packet, in microseconds</text>
+<rect x="24" y="50" width="12" height="12" rx="2" fill="#257de0"/><text x="42" y="61" font-size="13" fill="#666666">Array book (this project)</text>
+<rect x="214" y="50" width="12" height="12" rx="2" fill="#f47230"/><text x="232" y="61" font-size="13" fill="#666666">std::map book (baseline)</text>
+<text x="198" y="115" text-anchor="end" font-size="13" fill="#191919">Real NASDAQ messages</text>
+<path d="M210 88h79.0a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-79.0z" fill="#257de0"/><text x="300.9" y="104" font-size="13" fill="#191919">4.7</text>
+<path d="M210 112h114.0a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-114.0z" fill="#f47230"/><text x="335.9" y="128" font-size="13" fill="#191919">6.7</text>
+<text x="198" y="187" text-anchor="end" font-size="13" fill="#191919">Simulated feed, deep books</text>
+<path d="M210 160h125.5a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-125.5z" fill="#257de0"/><text x="347.5" y="176" font-size="13" fill="#191919">7.4</text>
+<path d="M210 184h459.8a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-459.8z" fill="#f47230"/><text x="681.8" y="200" font-size="13" fill="#191919">26.5</text>
+<line x1="210" x2="210" y1="80" y2="214" stroke="#d9d9d9"/></svg>
