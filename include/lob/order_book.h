@@ -190,6 +190,30 @@ class FastBook {
 
   std::size_t order_count() const noexcept { return order_index_.size(); }
 
+  // One price level, or nullptr if nothing rests there, and how many levels a
+  // side has. Together they let another book be compared with this one without
+  // building an ordered copy, which is what makes checking a whole trading day
+  // after every message affordable.
+  const Level* level(Side side, Price price) const {
+    const auto& levels = (side == Side::kBuy) ? bid_levels_ : ask_levels_;
+    const auto& bitmap = (side == Side::kBuy) ? bid_bitmap_ : ask_bitmap_;
+    const auto& overflow = (side == Side::kBuy) ? bid_overflow_ : ask_overflow_;
+    if (windowed_ && price >= base_) {
+      const Price delta = price - base_;
+      const std::size_t idx = delta / tick_;
+      if (idx < kWindowLevels && static_cast<Price>(idx) * tick_ == delta)
+        return ((bitmap[idx >> 6] >> (idx & 63)) & 1) ? &levels[idx] : nullptr;
+    }
+    const auto it = overflow.find(price);
+    return it == overflow.end() ? nullptr : &it->second;
+  }
+  std::size_t level_count(Side side) const {
+    const auto& bitmap = (side == Side::kBuy) ? bid_bitmap_ : ask_bitmap_;
+    std::size_t n = ((side == Side::kBuy) ? bid_overflow_ : ask_overflow_).size();
+    for (const std::uint64_t word : bitmap) n += static_cast<std::size_t>(std::popcount(word));
+    return n;
+  }
+
   // How often a price fell outside the direct-mapped window and had to use the
   // fallback tree. Reported rather than hidden: if this is not near zero, the
   // array is not doing the job it was chosen for.

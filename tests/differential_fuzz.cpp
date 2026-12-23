@@ -60,6 +60,20 @@ std::string render(const LevelsT& levels) {
     return ::testing::AssertionFailure()
            << "ask sides differ\n  naive: " << naive_asks << "\n  fast : " << fast_asks;
   }
+  // The single-level view that bench/replay_diff compares a whole day with.
+  for (const auto& [price, level] : naive.bids()) {
+    const FastBook::Level* other = fast.level(Side::kBuy, price);
+    if (other == nullptr || other->quantity != level.quantity)
+      return ::testing::AssertionFailure() << "level() misses bid " << price;
+  }
+  for (const auto& [price, level] : naive.asks()) {
+    const FastBook::Level* other = fast.level(Side::kSell, price);
+    if (other == nullptr || other->quantity != level.quantity)
+      return ::testing::AssertionFailure() << "level() misses ask " << price;
+  }
+  if (naive.bids().size() != fast.level_count(Side::kBuy) ||
+      naive.asks().size() != fast.level_count(Side::kSell))
+    return ::testing::AssertionFailure() << "level_count() differs";
   return ::testing::AssertionSuccess();
 }
 

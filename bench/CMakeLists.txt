@@ -7,3 +7,7 @@ target_link_libraries(tsc_probe PRIVATE lob_core)
 # real data can be attributed to the books rather than to transport.
 add_executable(replay_diff replay_diff.cpp)
 target_link_libraries(replay_diff PRIVATE lob_core lob_paths)
+
+# Times one book over a whole capture and reports how much memory it needed.
+add_executable(replay_time replay_time.cpp)
+target_link_libraries(replay_time PRIVATE lob_core lob_paths)

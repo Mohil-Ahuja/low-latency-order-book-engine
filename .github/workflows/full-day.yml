@@ -1,0 +1,65 @@
+name: full-day
+
+# Replays a complete NASDAQ trading day through both books. Started by hand,
+# because it downloads 3.5 GB and takes a while.
+on:
+  workflow_dispatch:
+  push:
+    branches: [full-day]
+    paths: [".github/workflows/full-day.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CAPTURE: https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/12302019.NASDAQ_ITCH50.gz
+
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-13 cmake ninja-build libgtest-dev liburing-dev
+      - name: Build
+        run: |
+          cmake --preset release && cmake --build build/release
+          # The same tools with the order lookup table as it was before.
+          git worktree add ../before HEAD
+          git show origin/main:include/lob/flat_hash_map.h > ../before/include/lob/flat_hash_map.h
+          (cd ../before && cmake --preset release && cmake --build build/release)
+          lscpu | grep -E 'Model name|^CPU\(s\)|L2|L3'; free -m; df -h .
+      - name: Get the trading day
+        run: |
+          curl -fsS --retry 3 "$CAPTURE" | gunzip > day.itch
+          ls -l day.itch
+      - name: Time and memory
+        run: |
+          for round in 1 2; do
+            for run in "none build" "naive build" "fast ../before/build" "fast build"; do
+              set -- $run
+              echo "== round $round, $1 from $2"
+              "$2/release/bench/replay_time" day.itch "$1" | tee -a "time-$round.txt"
+            done
+          done
+      - name: Compare the books after every message
+        run: |
+          pids=()
+          for shard in 0 1 2 3; do
+            build/release/bench/replay_diff day.itch 0 65536 $shard 4 > "diff-$shard.txt" 2>&1 & pids+=($!)
+          done
+          ok=0; for p in "${pids[@]}"; do wait "$p" || ok=1; done
+          cat diff-*.txt; exit $ok
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: full-day
+          path: |
+            time-*.txt
+            diff-*.txt
