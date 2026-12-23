@@ -25,6 +25,10 @@ add_executable(differential_fuzz differential_fuzz.cpp)
 target_link_libraries(differential_fuzz PRIVATE lob_core GTest::gtest_main)
 add_test(NAME differential_fuzz COMMAND differential_fuzz)
 
+add_executable(flat_hash_map_test flat_hash_map_test.cpp)
+target_link_libraries(flat_hash_map_test PRIVATE lob_core GTest::gtest_main)
+add_test(NAME flat_hash_map COMMAND flat_hash_map_test)
+
 add_executable(sequence_tracker_test sequence_tracker_test.cpp)
 target_link_libraries(sequence_tracker_test PRIVATE lob_core GTest::gtest_main)
 add_test(NAME sequence_tracker COMMAND sequence_tracker_test)

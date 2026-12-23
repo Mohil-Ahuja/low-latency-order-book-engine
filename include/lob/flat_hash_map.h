@@ -92,8 +92,19 @@ class OrderRefMap {
     while (true) {
       const std::uint64_t k = keys_[i];
       if (k == key) {
-        keys_[i] = kTombstone;
         --size_;
+        const std::size_t mask = capacity_ - 1;
+        if (keys_[(i + 1) & mask] != kEmpty) {
+          keys_[i] = kTombstone;
+          return true;
+        }
+        // No probe continues past this slot, so it can be blanked, and so can
+        // any tombstones that led up to it. Most erases end here.
+        do {
+          keys_[i] = kEmpty;
+          --used_;
+          i = (i - 1) & mask;
+        } while (keys_[i] == kTombstone);
         return true;
       }
       if (k == kEmpty) return false;
@@ -112,12 +123,15 @@ class OrderRefMap {
   }
 
  private:
+  // Makes room by doubling, or by only clearing out tombstones when those are
+  // what filled the table. Doubling every time made the table grow with every
+  // order a symbol had ever had, rather than with the orders still live.
   void grow() {
     const std::size_t old_capacity = capacity_;
     std::vector<std::uint64_t> old_keys = std::move(keys_);
     std::vector<std::uint32_t> old_values = std::move(values_);
 
-    capacity_ *= 2;
+    if (size_ * 10 >= capacity_ * 3) capacity_ *= 2;
     keys_.assign(capacity_, kEmpty);
     values_.assign(capacity_, 0);
     size_ = 0;
