@@ -65,3 +65,7 @@ To use real data, `scripts/fetch_itch_sample.sh` lists NASDAQ's sample files and
 - Kernel bypass (AF_XDP) is not implemented.
 
 The [full write-up](docs/details.md) has the design, all nine experiments and the bugs found on the way.
+
+## License
+
+MIT
